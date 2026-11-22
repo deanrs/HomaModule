@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "HomaModule",
+  "project_id": "ecce1c00-d007-4def-a862-42b3619fa190"
+}
