@@ -174,6 +174,7 @@ int homa_message_out_init(struct homa_rpc *rpc, int length)
 						     length);
 	rpc->msgout.granted = homa_effective_unsched(rpc->hsk->homa,
 						     rpc->route->peer, length);
+	rpc->msgout.sent_unscheduled = (rpc->msgout.granted == length);
 #endif /* See strip.py */
 	rpc->msgout.init_time = homa_clock();
 

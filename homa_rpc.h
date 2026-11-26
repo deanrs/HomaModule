@@ -120,7 +120,17 @@ struct homa_message_out {
 	int granted;
 
 	/**
-	 * @priority: Priority level to use for outgoing DATA packets.
+	 * @sent_unscheduled: True if this message was sent via the fully
+	 * unscheduled path (homa_effective_unsched() returned @length).
+	 * Set once in homa_message_out_init(); used by homa_rpc_end() to
+	 * release the per-peer unsched budget.  Needed because
+	 * @granted == @length is also true for a scheduled message that
+	 * received all its grants, so the comparison alone is ambiguous.
+	 */
+	bool sent_unscheduled;
+
+	/**
+	 * @priority: Priority level to use for transmitted packets.
 	 */
 	u8 priority;
 

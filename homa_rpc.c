@@ -317,12 +317,11 @@ void homa_rpc_end(struct homa_rpc *rpc)
 
 	/* Release the per-peer unscheduled budget we reserved when the
 	 * outgoing message was sent without grants (see homa_effective_unsched).
-	 * rpc->msgout.granted == rpc->msgout.length means the message was sent
-	 * fully unscheduled. Guard against an uninitialised msgout (length < 0).
+	 * Use sent_unscheduled rather than (granted == length): a scheduled
+	 * message whose last grant caps to msgout.length would satisfy the
+	 * comparison but was never charged to the peer counters.
 	 */
-	if (rpc->msgout.length > 0 &&
-	    rpc->msgout.granted == rpc->msgout.length &&
-	    rpc->route) {
+	if (rpc->msgout.sent_unscheduled && rpc->route) {
 		atomic_sub(rpc->msgout.length,
 			   &rpc->route->peer->unsched_outstanding);
 		atomic_dec(&rpc->route->peer->unsched_flow_count);
