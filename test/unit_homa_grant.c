@@ -1154,6 +1154,80 @@ TEST_F(homa_grant, homa_grant_promote_rpc__promote_to_top_of_peer_list_and_adjus
 		     "id 106 remaining 60000; "
 		     "peer 2.2.3.4: id 102 remaining 40000", unit_log_get());
 }
+TEST_F(homa_grant, homa_grant_manage_rpc__revoke_sent_on_displacement)
+{
+	/* When a higher-priority RPC displaces an existing active RPC,
+	 * the displaced RPC's grant must be rolled back and a REVOKE sent.
+	 */
+	struct homa_grant *grant = self->homa.grant;
+	struct homa_rpc *rpc1, *rpc2;
+
+	rpc1 = test_rpc(self, 100, self->server_ip, 50000);
+	rpc2 = test_rpc(self, 102, self->server_ip, 20000);
+	grant->max_overcommit = 1;
+
+	homa_rpc_lock(rpc1);
+	homa_grant_manage_rpc(grant, rpc1);
+	/* Simulate grants issued and partial data received for rpc1. */
+	rpc1->msgin.granted = 10000;
+	rpc1->msgin.recv_end = 5000;
+	rpc1->msgin.bytes_remaining = 45000;
+	rpc1->msgin.rec_incoming = 5000;
+	atomic_add(5000, &grant->total_incoming);
+	atomic_add(5000, &grant->sched_incoming);
+	homa_rpc_unlock(rpc1);
+
+	unit_log_clear();
+	homa_rpc_lock(rpc2);
+	homa_grant_manage_rpc(grant, rpc2);
+	homa_rpc_unlock(rpc2);
+
+	EXPECT_EQ(-1, rpc1->msgin.active_ix);
+	EXPECT_EQ(0, rpc2->msgin.active_ix);
+	EXPECT_EQ(5000, rpc1->msgin.granted);
+	EXPECT_EQ(0, rpc1->msgin.rec_incoming);
+	EXPECT_EQ(0, atomic_read(&grant->total_incoming));
+	EXPECT_STREQ("xmit REVOKE 5000", unit_log_get());
+}
+TEST_F(homa_grant, homa_grant_promote_rpc__revoke_sent_on_displacement)
+{
+	/* When promote_rpc displaces an active RPC, the displaced RPC's
+	 * grant must be rolled back and a REVOKE sent.
+	 */
+	struct homa_grant *grant = self->homa.grant;
+	struct homa_rpc *rpc1, *rpc2;
+
+	grant->max_overcommit = 1;
+	rpc1 = test_rpc_mngd(self, 100, self->server_ip, 30000);
+	rpc2 = test_rpc_mngd(self, 102, self->server_ip, 40000);
+	EXPECT_EQ(0, rpc1->msgin.active_ix);
+	EXPECT_EQ(-1, rpc2->msgin.active_ix);
+
+	/* Set up rpc1 as if grants were issued and some data received. */
+	homa_rpc_lock(rpc1);
+	rpc1->msgin.granted = 10000;
+	rpc1->msgin.recv_end = 5000;
+	rpc1->msgin.bytes_remaining = 25000;
+	rpc1->msgin.rec_incoming = 5000;
+	homa_rpc_unlock(rpc1);
+	atomic_add(5000, &grant->total_incoming);
+	atomic_add(5000, &grant->sched_incoming);
+
+	/* Reduce rpc2's remaining below rpc1's so it outranks rpc1. */
+	rpc2->msgin.bytes_remaining = 20000;
+
+	unit_log_clear();
+	homa_rpc_lock(rpc2);
+	homa_grant_promote_rpc(grant, rpc2);
+	homa_rpc_unlock(rpc2);
+
+	EXPECT_EQ(-1, rpc1->msgin.active_ix);
+	EXPECT_EQ(0, rpc2->msgin.active_ix);
+	EXPECT_EQ(5000, rpc1->msgin.granted);
+	EXPECT_EQ(0, rpc1->msgin.rec_incoming);
+	EXPECT_EQ(0, atomic_read(&grant->total_incoming));
+	EXPECT_STREQ("xmit REVOKE 5000", unit_log_get());
+}
 
 TEST_F(homa_grant, homa_grant_update_incoming__basics)
 {
@@ -2145,4 +2219,124 @@ TEST_F(homa_grant, homa_grant_update_sysctl_deps__dynamic_windows)
 	EXPECT_EQ(25000, self->homa.grant->windows[3]);
 	EXPECT_EQ(12500, self->homa.grant->windows[HOMA_MAX_GRANTS - 1]);
 	EXPECT_EQ(11111, self->homa.grant->windows[HOMA_MAX_GRANTS]);
+}
+
+/* ---- sched_incoming accounting ---- */
+
+TEST_F(homa_grant, homa_grant_init_rpc__initial_unsched)
+{
+	struct homa_rpc *rpc1, *rpc2;
+
+	/* Normal case: initial_unsched matches the unsched argument. */
+	rpc1 = unit_client_rpc(&self->hsk, UNIT_OUTGOING, self->client_ip,
+			       self->server_ip, self->server_port, 100, 1000,
+			       20000);
+	homa_rpc_lock(rpc1);
+	homa_message_in_init(rpc1, 20000, 5000);
+	homa_rpc_unlock(rpc1);
+	EXPECT_EQ(5000, rpc1->msgin.initial_unsched);
+
+	/* When unsched exceeds message length, initial_unsched is clamped. */
+	rpc2 = unit_client_rpc(&self->hsk, UNIT_OUTGOING, self->client_ip,
+			       self->server_ip, self->server_port, 102, 1000,
+			       20000);
+	homa_rpc_lock(rpc2);
+	homa_message_in_init(rpc2, 20000, 25000);
+	homa_rpc_unlock(rpc2);
+	EXPECT_EQ(20000, rpc2->msgin.initial_unsched);
+}
+TEST_F(homa_grant, homa_grant_try_send__sched_incoming)
+{
+	struct homa_grant *grant = self->homa.grant;
+	struct homa_rpc *rpc;
+
+	rpc = test_rpc_mngd(self, 100, self->server_ip, 20000);
+	rpc->msgin.bytes_remaining = 19900;  /* 100 bytes received */
+	rpc->msgin.granted = 300;
+	rpc->msgin.rec_incoming = 200;
+	grant->max_incoming = 100000;
+	grant->window = 1200;
+	atomic_set(&grant->total_incoming, 500);
+	atomic_set(&grant->sched_incoming, 300);
+
+	homa_rpc_lock(rpc);
+	homa_grant_try_send(grant, rpc, true);
+	homa_rpc_unlock(rpc);
+	/* delta = received(100) + window(1200) - prev_granted(300) = 1000;
+	 * sched_incoming increases by delta.
+	 */
+	EXPECT_EQ(1300, atomic_read(&grant->sched_incoming));
+}
+TEST_F(homa_grant, homa_grant_update_incoming__sched_incoming_unsched_not_counted)
+{
+	struct homa_grant *grant = self->homa.grant;
+	struct homa_rpc *rpc;
+
+	rpc = test_rpc_mngd(self, 200, self->server_ip, 20000);
+	/* Simulate an RPC with 3000 unscheduled bytes; no grants issued yet.
+	 * 1000 bytes have arrived (all unscheduled).
+	 */
+	rpc->msgin.initial_unsched = 3000;
+	rpc->msgin.granted = 3000;
+	rpc->msgin.bytes_remaining = 19000;
+	rpc->msgin.rec_incoming = 0;
+	atomic_set(&grant->sched_incoming, 0);
+	atomic_set(&grant->total_incoming, 0);
+
+	homa_grant_update_incoming(grant, rpc);
+
+	/* incoming = 3000 - 1000 = 2000; grants_issued = 3000-3000 = 0;
+	 * sched_incoming must not change.
+	 */
+	EXPECT_EQ(0, atomic_read(&grant->sched_incoming));
+	EXPECT_EQ(2000, atomic_read(&grant->total_incoming));
+}
+TEST_F(homa_grant, homa_grant_update_incoming__sched_incoming_grant_bytes_received)
+{
+	struct homa_grant *grant = self->homa.grant;
+	struct homa_rpc *rpc;
+
+	rpc = test_rpc_mngd(self, 200, self->server_ip, 20000);
+	/* 3000 initial unscheduled bytes; 5000 more granted; 4000 received. */
+	rpc->msgin.initial_unsched = 3000;
+	rpc->msgin.granted = 8000;
+	rpc->msgin.bytes_remaining = 16000;  /* 4000 bytes received */
+	rpc->msgin.rec_incoming = 8000;
+	atomic_set(&grant->sched_incoming, 5000);
+	atomic_set(&grant->total_incoming, 8000);
+
+	homa_grant_update_incoming(grant, rpc);
+
+	/* incoming = 8000 - 4000 = 4000; grants_issued = 5000;
+	 * old_grant = min(5000,8000) = 5000; new_grant = min(5000,4000) = 4000;
+	 * sched_incoming decreases by 1000.
+	 */
+	EXPECT_EQ(4000, atomic_read(&grant->sched_incoming));
+	EXPECT_EQ(4000, rpc->msgin.rec_incoming);
+}
+TEST_F(homa_grant, homa_grant_unmanage_rpc__sched_incoming)
+{
+	struct homa_grant *grant = self->homa.grant;
+	struct homa_rpc *rpc;
+
+	rpc = test_rpc(self, 200, self->server_ip, 20000);
+	homa_rpc_lock(rpc);
+	homa_grant_manage_rpc(grant, rpc);
+	/* Override fields after manage_rpc to set up desired accounting state.
+	 * 3000 initial unscheduled bytes; 5000 granted; 4000 still incoming.
+	 */
+	rpc->msgin.initial_unsched = 3000;
+	rpc->msgin.granted = 8000;
+	rpc->msgin.rec_incoming = 4000;
+	atomic_set(&grant->sched_incoming, 7000);
+	atomic_set(&grant->total_incoming, 4000);
+
+	homa_grant_unmanage_rpc(rpc);
+	homa_rpc_unlock(rpc);
+
+	/* grants_issued = 5000; grant_inflight = min(5000, 4000) = 4000;
+	 * sched_incoming decreases by 4000.
+	 */
+	EXPECT_EQ(3000, atomic_read(&grant->sched_incoming));
+	EXPECT_EQ(0, rpc->msgin.rec_incoming);
 }

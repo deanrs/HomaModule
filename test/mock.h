@@ -13,8 +13,9 @@
 #define atomic64_cmpxchg_relaxed mock_cmpxchg
 
 #undef alloc_percpu_gfp
-#define alloc_percpu_gfp(type, flags) mock_malloc(10 * sizeof(type), flags, \
-						  "free_percpu")
+#define alloc_percpu_gfp(type, flags) \
+	((type __percpu *)((uintptr_t)mock_malloc(10 * sizeof(type), flags, \
+						  "free_percpu")))
 
 #define compound_order mock_compound_order
 
@@ -27,7 +28,7 @@
 #define cpu_to_node mock_cpu_to_node
 
 #undef current
-#define current current_task
+#define current mock_current_task
 
 #undef DECLARE_PER_CPU
 #define DECLARE_PER_CPU(type, name) extern type name[10]
@@ -48,7 +49,7 @@
 #define for_each_possible_cpu(i) for (i = 0; i < nr_cpu_ids; i++)
 
 #undef free_percpu
-#define free_percpu(name) mock_free(name, "free_percpu")
+#define free_percpu(name) mock_free((const void *)((uintptr_t)(name)), "free_percpu")
 
 #define get_page mock_get_page
 
@@ -113,7 +114,8 @@
 #define per_cpu(name, core) (name[core])
 
 #undef per_cpu_ptr
-#define per_cpu_ptr(name, core) (&name[core])
+#define per_cpu_ptr(name, core) \
+	((__typeof_unqual__(*(name)) *)((uintptr_t)(&(name)[(core)])))
 
 #undef preempt_disable
 #define preempt_disable() mock_preempt_disable()
@@ -174,7 +176,8 @@
 #define tcp_v6_check(...) (~(__force __sum16)666U)
 
 #undef this_cpu_ptr
-#define this_cpu_ptr(name) (&name[cpu_number])
+#define this_cpu_ptr(name) \
+	((__typeof_unqual__(*(name)) *)((uintptr_t)(&(name)[cpu_number])))
 
 #undef __this_cpu_read
 #define __this_cpu_read(name) (name[cpu_number])
@@ -274,7 +277,38 @@ extern int         mock_xmit_log_verbose;
 extern int         mock_xmit_log_hijack;
 extern char        mock_xmit_prios[];
 
-extern struct task_struct *current_task;
+extern struct task_struct *mock_current_task;
+extern int mock_cpu_number;
+extern int mock_preempt_count;
+
+/* GCC 14 on x86 declares cpu_number and __preempt_count as __seg_gs
+ * per-cpu variables, conflicting with mock.c's plain-global definitions.
+ * Override those names to point at the mock globals instead.
+ */
+#define cpu_number mock_cpu_number
+#define __preempt_count mock_preempt_count
+
+/* Accessors for percpu_stubs.c's __preempt_count linker symbol, which is
+ * modified by kernel inline functions compiled before mock.h (e.g.
+ * bit_spin_lock in bit_spinlock.h). We cannot name that variable directly
+ * here because mock.h's #define __preempt_count mock_preempt_count would
+ * intercept it.
+ */
+extern int  percpu_stubs_get_preempt_count(void);
+extern int  percpu_stubs_drain_preempt(void);
+extern void percpu_stubs_reset_preempt(void);
+
+/* The kernel's rhashtable_init / rhashtable_init_noprof macros wrap calls in
+ * alloc-tag + lock_class_key machinery that calls the 3-arg
+ * __rhashtable_init_noprof. Our backported rhashtable_v7_0_14.c only provides
+ * a 2-arg rhashtable_init_noprof. Bypass the wrappers entirely by redefining
+ * rhashtable_init to call the backported 2-arg function directly.
+ */
+#undef rhashtable_init_noprof
+#undef rhashtable_init
+extern int rhashtable_init_noprof(struct rhashtable *ht,
+				  const struct rhashtable_params *params);
+#define rhashtable_init(ht, params) rhashtable_init_noprof((ht), (params))
 
 struct page *
 	    mock_alloc_pages(gfp_t gfp, unsigned order);
@@ -370,5 +404,27 @@ struct sk_buff *
 			 int sequence, int extra_bytes);
 void        mock_teardown(void);
 void       *mock_vmalloc(size_t size);
+
+/* GCC 14 on x86 gives an error when __typeof__() is applied to a __percpu
+ * (__seg_gs address-space) lvalue to declare an auto variable, as the
+ * original __EXPECT macro in kselftest_harness.h does.  Override __EXPECT
+ * with a version that casts both sides to long long, which works for all
+ * integer and pointer comparisons in the Homa unit test suite.
+ */
+#ifdef __EXPECT
+#undef __EXPECT
+#define __EXPECT(_expected, _seen, _t, return_or_NULL) do { \
+	long long __exp  = (long long)(_expected); \
+	long long __seen = (long long)(_seen); \
+	__INC_STEP(__current_test); \
+	if (!(__exp _t __seen)) { \
+		__TH_LOG(" Expected %s (%lld) %s %s (%lld)", \
+			 #_expected, __exp, #_t, #_seen, __seen); \
+		__current_test->passed = 0; \
+		__current_test->trigger = 1; \
+		return_or_NULL; \
+	} \
+} while (0)
+#endif /* __EXPECT */
 
 #endif /* _HOMA_MOCK_H */

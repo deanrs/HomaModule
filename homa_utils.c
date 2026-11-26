@@ -66,6 +66,7 @@ int homa_init(struct homa *homa)
 	/* Wild guesses to initialize configuration values... */
 #ifndef __STRIP__ /* See strip.py */
 	homa->unsched_bytes = 40000;
+	homa->max_unsched_bytes = 400000;  /* same as max_incoming default */
 	homa->poll_usecs = 50;
 	homa->num_priorities = HOMA_MAX_PRIORITIES;
 	for (i = 0; i < HOMA_MAX_PRIORITIES; i++)

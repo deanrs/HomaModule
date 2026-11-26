@@ -138,6 +138,42 @@ struct homa_grant {
 	atomic_t total_incoming ____cacheline_aligned_in_smp;
 
 	/**
+	 * @sched_incoming: Number of bytes committed via grants (the
+	 * "scheduled" fraction of @total_incoming).  Excludes the initial
+	 * unscheduled bytes of each incoming message, which are accounted in
+	 * @total_incoming via the first call to homa_grant_update_incoming()
+	 * but do not represent grant-engine pressure.
+	 *
+	 * Maintained in lockstep with @total_incoming:
+	 *   - homa_grant_try_send()         increments both by grant delta
+	 *   - homa_grant_update_incoming()  decrements only the grant portion
+	 *   - homa_grant_unmanage_rpc()     decrements the residual
+	 *
+	 * Used by homa_effective_unsched() so the adaptive threshold collapses
+	 * only under grant pressure, not because of unscheduled bytes that
+	 * happen to be in-flight.
+	 */
+	atomic_t sched_incoming;
+
+	/**
+	 * @smooth_thresh: EWMA-smoothed adaptive unscheduled threshold (bytes).
+	 * Updated locklessly by homa_effective_unsched() on each outbound
+	 * message decision. 0 means uninitialized; seeded on first use.
+	 *
+	 * The smoothing dampens snap-to-min_u collapses under transient load
+	 * spikes: a brief burst raises total_incoming momentarily, but the
+	 * smoothed threshold decays gradually rather than dropping to
+	 * unsched_bytes in a single step. Under *sustained* load the EWMA
+	 * still converges to min_u; this is correct behaviour.
+	 *
+	 * Update is a racy read-modify-set (atomic_read + arithmetic +
+	 * atomic_set, no cmpxchg). Multiple concurrent callers produce a
+	 * noisy approximation; the error is bounded and benign for a soft
+	 * heuristic signal.
+	 */
+	atomic_t smooth_thresh;
+
+	/**
 	 * @needy_active: Bit i of this value is 1 if the RPC in slot i of
 	 * @active_rpcs has available window that it could not grant because
 	 * @max_incoming was exceeded. This variable is manipulated locklessly
@@ -264,6 +300,7 @@ void     homa_grant_remove_active(struct homa_grant *grant, int slot);
 void     homa_grant_remove_grantable(struct homa_grant *grant,
 				     struct homa_rpc *rpc);
 void     homa_grant_send(struct homa_rpc *rpc, int priority);
+void     homa_grant_send_revoke(struct homa_rpc *rpc);
 void     homa_grant_try_send(struct homa_grant *grant, struct homa_rpc *rpc,
 			     bool check_needy);
 void     homa_grant_unmanage_rpc(struct homa_rpc *rpc);

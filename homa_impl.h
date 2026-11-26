@@ -207,6 +207,20 @@ struct homa {
 	 * @unsched_bytes and @window). Set externally via sysctl.
 	 */
 	int unsched_bytes;
+
+	/**
+	 * @max_unsched_bytes: Upper bound for adaptive unscheduled-byte
+	 * scaling. When the network is lightly loaded (few incoming grants
+	 * outstanding) the effective unscheduled window grows from
+	 * @unsched_bytes toward this value, eliminating grant round-trips
+	 * for medium/large messages that would otherwise stall the sender.
+	 * Under load the window shrinks back to @unsched_bytes, restoring
+	 * incast protection. Set to 0 or <= @unsched_bytes to disable
+	 * the adaptive behaviour and use a fixed window. Set externally
+	 * via sysctl.
+	 */
+	int max_unsched_bytes;
+
 #endif /* See strip.py */
 
 	/**
@@ -670,6 +684,9 @@ void     homa_request_retrans(struct homa_rpc *rpc);
 int      homa_resend_data(struct homa_rpc *rpc, int start, int end);
 void     homa_resend_pkt(struct sk_buff *skb, struct homa_rpc *rpc,
 			 struct homa_sock *hsk);
+#ifndef __STRIP__ /* See strip.py */
+void     homa_revoke_pkt(struct sk_buff *skb, struct homa_rpc *rpc);
+#endif /* See strip.py */
 void     homa_rpc_handoff(struct homa_rpc *rpc);
 int      homa_rpc_tx_end(struct homa_rpc *rpc);
 int      homa_sendmsg(struct sock *sk, struct msghdr *msg, size_t len);

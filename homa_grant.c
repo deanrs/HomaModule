@@ -202,6 +202,7 @@ void homa_grant_init_rpc(struct homa_rpc *rpc, int unsched)
 		set_bit(RPC_GRANTABLE, &rpc->flags);
 	rpc->msgin.granted = unsched;
 	rpc->msgin.prev_grant = unsched;
+	rpc->msgin.initial_unsched = unsched;
 }
 
 /**
@@ -513,6 +514,7 @@ void homa_grant_manage_rpc(struct homa_grant *grant, struct homa_rpc *rpc)
 	__must_hold(rpc->bucket->lock)
 {
 	struct homa_rpc *bumped;
+	struct homa_rpc *revoke_rpc = NULL;
 	u64 time;
 	int slot;
 
@@ -529,13 +531,66 @@ void homa_grant_manage_rpc(struct homa_grant *grant, struct homa_rpc *rpc)
 	 */
 	slot = homa_grant_find_victim(grant, rpc);
 	if (slot >= 0) {
-		/* If the victim slot was occupied, move its RP
+		/* If the victim slot was occupied, move its RPC
 		 * from @active_rpcs to a grantable list.
 		 */
 		bumped = grant->active_rpcs[slot].rpc;
 		if (bumped) {
 			homa_rpc_lock(bumped);
 			homa_grant_remove_active(grant, slot);
+
+			/* Roll back any grants beyond the received watermark.
+			 * This frees up incoming budget and queues a REVOKE so
+			 * the sender stops at recv_end.  Must be done under
+			 * both locks so the accounting update is atomic with
+			 * the displacement.
+			 */
+			if (bumped->msgin.granted > bumped->msgin.recv_end &&
+			    test_bit(RPC_GRANTABLE, &bumped->flags)) {
+				int received, new_rec, og, ng, og_inf, ng_inf;
+				int new_granted = bumped->msgin.recv_end;
+
+				/* Subtract the old contribution. */
+				if (bumped->msgin.rec_incoming != 0) {
+					og = bumped->msgin.granted -
+					     bumped->msgin.initial_unsched;
+					if (og < 0)
+						og = 0;
+					og_inf = min(og,
+						     bumped->msgin.rec_incoming);
+					atomic_sub(bumped->msgin.rec_incoming,
+						   &grant->total_incoming);
+					if (og_inf > 0)
+						atomic_sub(og_inf,
+							   &grant->sched_incoming);
+					bumped->msgin.rec_incoming = 0;
+				}
+
+				/* Set new granted and recompute contribution. */
+				bumped->msgin.granted = new_granted;
+				received = bumped->msgin.length -
+					   bumped->msgin.bytes_remaining;
+				new_rec = new_granted - received;
+				if (new_rec < 0)
+					new_rec = 0;
+				if (new_rec > 0) {
+					ng = new_granted -
+					     bumped->msgin.initial_unsched;
+					if (ng < 0)
+						ng = 0;
+					ng_inf = min(ng, new_rec);
+					atomic_add(new_rec,
+						   &grant->total_incoming);
+					if (ng_inf > 0)
+						atomic_add(ng_inf,
+							   &grant->sched_incoming);
+					bumped->msgin.rec_incoming = new_rec;
+				}
+
+				homa_rpc_hold(bumped);
+				revoke_rpc = bumped;
+			}
+
 			homa_grant_insert_grantable(grant, bumped);
 			homa_rpc_unlock(bumped);
 		}
@@ -558,7 +613,7 @@ void homa_grant_manage_rpc(struct homa_grant *grant, struct homa_rpc *rpc)
 		} else {
 			homa_grant_unlock(grant);
 		}
-		return;
+		goto send_revoke;
 	}
 
 	if (slot >= 0)
@@ -578,6 +633,20 @@ void homa_grant_manage_rpc(struct homa_grant *grant, struct homa_rpc *rpc)
 	if (grant->num_grantable_rpcs > grant->max_grantable_rpcs)
 		grant->max_grantable_rpcs = grant->num_grantable_rpcs;
 	homa_grant_unlock(grant);
+
+send_revoke:
+	/* Send a REVOKE to the displaced RPC's sender (outside grant lock,
+	 * with only the RPC lock held, matching homa_grant_check_fifo style).
+	 */
+	if (revoke_rpc) {
+		homa_rpc_unlock(rpc);
+		homa_rpc_lock(revoke_rpc);
+		if (revoke_rpc->state != RPC_DEAD)
+			homa_grant_send_revoke(revoke_rpc);
+		homa_rpc_unlock(revoke_rpc);
+		homa_rpc_put(revoke_rpc);
+		homa_rpc_lock(rpc);
+	}
 }
 
 /**
@@ -632,7 +701,17 @@ void homa_grant_unmanage_rpc(struct homa_rpc *rpc)
 		grant->oldest_rpc = NULL;
 	}
 	if (rpc->msgin.rec_incoming != 0) {
+		int grants_issued, grant_inflight;
+
 		atomic_sub(rpc->msgin.rec_incoming, &grant->total_incoming);
+
+		/* Subtract the grant-committed portion from sched_incoming. */
+		grants_issued = rpc->msgin.granted - rpc->msgin.initial_unsched;
+		grant_inflight = (grants_issued > 0) ?
+				 min(grants_issued, rpc->msgin.rec_incoming) : 0;
+		if (grant_inflight > 0)
+			atomic_sub(grant_inflight, &grant->sched_incoming);
+
 		rpc->msgin.rec_incoming = 0;
 	}
 
@@ -694,6 +773,7 @@ void homa_grant_promote_rpc(struct homa_grant *grant, struct homa_rpc *rpc)
 {
 	struct homa_peer *peer = rpc->route->peer;
 	struct homa_rpc *other, *victim;
+	struct homa_rpc *revoke_rpc = NULL;
 	int slot;
 
 	homa_grant_add_lock(grant, rpc);
@@ -727,6 +807,54 @@ void homa_grant_promote_rpc(struct homa_grant *grant, struct homa_rpc *rpc)
 			homa_rpc_unlock(rpc);
 			homa_rpc_lock(victim);
 			homa_grant_remove_active(grant, slot);
+
+			/* Roll back grants beyond the received watermark,
+			 * same logic as in homa_grant_manage_rpc.
+			 */
+			if (victim->msgin.granted > victim->msgin.recv_end &&
+			    test_bit(RPC_GRANTABLE, &victim->flags)) {
+				int received, new_rec, og, ng, og_inf, ng_inf;
+				int new_granted = victim->msgin.recv_end;
+
+				if (victim->msgin.rec_incoming != 0) {
+					og = victim->msgin.granted -
+					     victim->msgin.initial_unsched;
+					if (og < 0)
+						og = 0;
+					og_inf = min(og,
+						     victim->msgin.rec_incoming);
+					atomic_sub(victim->msgin.rec_incoming,
+						   &grant->total_incoming);
+					if (og_inf > 0)
+						atomic_sub(og_inf,
+							   &grant->sched_incoming);
+					victim->msgin.rec_incoming = 0;
+				}
+
+				victim->msgin.granted = new_granted;
+				received = victim->msgin.length -
+					   victim->msgin.bytes_remaining;
+				new_rec = new_granted - received;
+				if (new_rec < 0)
+					new_rec = 0;
+				if (new_rec > 0) {
+					ng = new_granted -
+					     victim->msgin.initial_unsched;
+					if (ng < 0)
+						ng = 0;
+					ng_inf = min(ng, new_rec);
+					atomic_add(new_rec,
+						   &grant->total_incoming);
+					if (ng_inf > 0)
+						atomic_add(ng_inf,
+							   &grant->sched_incoming);
+					victim->msgin.rec_incoming = new_rec;
+				}
+
+				homa_rpc_hold(victim);
+				revoke_rpc = victim;
+			}
+
 			homa_grant_insert_grantable(grant, victim);
 			homa_rpc_unlock(victim);
 			homa_rpc_lock(rpc);
@@ -740,6 +868,17 @@ void homa_grant_promote_rpc(struct homa_grant *grant, struct homa_rpc *rpc)
 
 done:
 	homa_grant_unlock(grant);
+
+	/* Send REVOKE after releasing grant lock (rpc lock still held). */
+	if (revoke_rpc) {
+		homa_rpc_unlock(rpc);
+		homa_rpc_lock(revoke_rpc);
+		if (revoke_rpc->state != RPC_DEAD)
+			homa_grant_send_revoke(revoke_rpc);
+		homa_rpc_unlock(revoke_rpc);
+		homa_rpc_put(revoke_rpc);
+		homa_rpc_lock(rpc);
+	}
 }
 
 /**
@@ -754,16 +893,41 @@ done:
 void homa_grant_update_incoming(struct homa_grant *grant, struct homa_rpc *rpc)
 	__must_hold(rpc->bucket->lock)
 {
-	int incoming, delta;
+	int incoming, delta, old_rec;
 
 	incoming = rpc->msgin.granted - (rpc->msgin.length -
 					 rpc->msgin.bytes_remaining);
 	if (incoming < 0)
 		incoming = 0;
-	delta = incoming - rpc->msgin.rec_incoming;
+	old_rec = rpc->msgin.rec_incoming;
+	delta = incoming - old_rec;
 	if (delta != 0 && test_bit(RPC_GRANTABLE, &rpc->flags)) {
+		int grants_issued, old_grant, new_grant;
+
 		atomic_add(delta, &grant->total_incoming);
 		rpc->msgin.rec_incoming = incoming;
+
+		/*
+		 * Update sched_incoming for the grant-committed portion only.
+		 * grant_inflight = min(grants_ever_issued_for_rpc, rec_incoming)
+		 * where grants_ever_issued = msgin.granted - msgin.initial_unsched.
+		 *
+		 * On the first call (initial unscheduled registration):
+		 *   grants_issued = initial_unsched - initial_unsched = 0
+		 *   → sched_incoming unchanged (correct: no grants yet).
+		 * On subsequent calls (bytes arriving, delta < 0):
+		 *   The decrease may be from unscheduled bytes (no sched change)
+		 *   or from grant bytes (sched_incoming decreases accordingly).
+		 */
+		grants_issued = rpc->msgin.granted - rpc->msgin.initial_unsched;
+		if (grants_issued > 0) {
+			old_grant = min(grants_issued, old_rec);
+			new_grant = min(grants_issued, incoming);
+			if (old_grant != new_grant)
+				atomic_add(new_grant - old_grant,
+					   &grant->sched_incoming);
+		}
+
 		if (rpc->msgin.active_ix < 0)
 			homa_grant_promote_rpc(rpc->hsk->homa->grant, rpc);
 	}
@@ -788,6 +952,24 @@ void homa_grant_send(struct homa_rpc *rpc, int priority)
 		   rpc->msgin.granted - rpc->msgin.prev_grant);
 	rpc->msgin.prev_grant = rpc->msgin.granted;
 	homa_xmit_control(GRANT, &grant, sizeof(grant), rpc);
+}
+
+/**
+ * homa_grant_send_revoke() - Send a REVOKE packet for an RPC whose granted
+ * offset has been rolled back due to displacement from active_rpcs.  The
+ * @rpc->msgin.granted field must already have been set to the rollback offset
+ * before this is called.
+ * @rpc:    RPC for which to send REVOKE.  Must be locked by caller.
+ */
+void homa_grant_send_revoke(struct homa_rpc *rpc)
+	__must_hold(rpc->bucket->lock)
+{
+	struct homa_revoke_hdr revoke;
+
+	revoke.offset = htonl(rpc->msgin.granted);
+	tt_record2("sending REVOKE for id %d, offset %d",
+		   rpc->id, rpc->msgin.granted);
+	homa_xmit_control(REVOKE, &revoke, sizeof(revoke), rpc);
 }
 
 /**
@@ -836,6 +1018,7 @@ void homa_grant_try_send(struct homa_grant *grant, struct homa_rpc *rpc,
 	rpc->msgin.granted += delta;
 	rpc->msgin.rec_incoming += delta;
 	atomic_add(delta, &grant->total_incoming);
+	atomic_add(delta, &grant->sched_incoming);
 
 	/* Scan the active RPCs to compute rpc's rank (how many active RPCs
 	 * have higher grant priority). This is racy in that the priority

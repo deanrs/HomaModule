@@ -46,6 +46,11 @@ homa-y = $(HOMA_OBJS)
 MY_CFLAGS += -g
 ccflags-y += $(MY_CFLAGS)
 
+# Remove UBSAN sanitizers — they add branch overhead to every shift/bool/enum
+# operation and multiply badly against Homa's per-packet grant hot path.
+# Safe to remove: these are debug/validation flags, not ABI-affecting.
+ccflags-remove-y += -fsanitize=shift -fsanitize=bool -fsanitize=enum
+
 else
 
 all:

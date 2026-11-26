@@ -58,7 +58,7 @@ int homa_pool_set_region(struct homa_pool *pool, void __user *region,
 	 * full-size messages.
 	 */
 	min_size = nr_cpu_ids;
-	min_size = min_size * HOMA_BPAGE_SIZE + 2 * HOMA_MAX_MESSAGE_LENGTH;
+	min_size = (min_size + 2 * HOMA_MAX_BPAGES) * HOMA_BPAGE_SIZE;
 	if (region_size < min_size) {
 		pool->hsk->error_msg = "buffer pool is not large enough";
 		return -EINVAL;

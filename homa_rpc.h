@@ -239,6 +239,19 @@ struct homa_message_in {
 	int rec_incoming;
 
 	/**
+	 * @initial_unsched: Unscheduled byte count at the time this RPC was
+	 * registered with the grant engine (the value of @granted when
+	 * homa_grant_init_rpc() ran). Separates the unscheduled contribution
+	 * to @rec_incoming from the grant-committed contribution, which is
+	 * needed to maintain @grant->sched_incoming accurately.
+	 *
+	 * Invariant: grant_inflight = min(granted - initial_unsched,
+	 *                                 rec_incoming)
+	 * where grant_inflight is this RPC's contribution to sched_incoming.
+	 */
+	int initial_unsched;
+
+	/**
 	 * @birth: homa_clock() time when this structure was initialized
 	 * (i.e. first data packet was received for message).
 	 */

@@ -58,6 +58,11 @@ This protocol applies when ending a Beads implementation workflow. It is subordi
 <!-- END BEADS INTEGRATION -->
 
 
+## Critical Rules for This Project
+
+**Never assume hardware configuration is identical across machines.**
+Each host (pve01, pve02, or any other node) must be verified independently before drawing conclusions or taking action. Do not infer that because one machine behaves a certain way, another will too — even if they appear to be running the same OS and kernel. This applies to: Secure Boot state, kernel config, NIC type, BIOS settings, installed packages, loaded modules, and anything else that affects system behavior. Always check, never assume.
+
 ## Build & Test
 
 _Add your build and test commands here_

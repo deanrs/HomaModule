@@ -136,8 +136,19 @@ TEST_F(homa_outgoing, homa_message_out_init__basics)
 	homa_peer_set_cutoffs(srpc->route->peer, INT_MAX, 0, 0, INT_MAX, 10000,
 			      5000, 1000, 500);
 
-	/* First call: unsched < length. */
-	self->homa.unsched_bytes = 5000;
+	/* Pin unsched_bytes == max_unsched_bytes so the adaptive range is
+	 * disabled and the threshold is always exactly unsched_bytes.
+	 * Tests for adaptive/EWMA behaviour live in homa_message_out_init__
+	 * smooth_thresh_* below.
+	 */
+	self->homa.unsched_bytes = 10000;
+	self->homa.max_unsched_bytes = 10000;
+
+	/* First call: message is scheduled. */
+	EXPECT_EQ(0, homa_message_out_init(srpc, 10001));
+	EXPECT_EQ(0, srpc->msgout.granted);
+
+	/* Second call: message is unscheduled. */
 	EXPECT_EQ(0, homa_message_out_init(srpc, 10000));
 	EXPECT_EQ(1, srpc->msgout.unscheduled);
 	EXPECT_EQ(1, srpc->msgout.granted);
@@ -147,6 +158,179 @@ TEST_F(homa_outgoing, homa_message_out_init__basics)
 	EXPECT_EQ(0, homa_message_out_init(srpc, 2000));
 	EXPECT_EQ(2000, srpc->msgout.unscheduled);
 	EXPECT_EQ(2000, srpc->msgout.granted);
+}
+TEST_F(homa_outgoing, homa_message_out_init__smooth_thresh_seeds_on_first_use)
+{
+	struct homa_rpc *srpc;
+
+	srpc = unit_server_rpc(&self->hsk, UNIT_RCVD_ONE_PKT, self->client_ip,
+		self->server_ip, self->client_port, 1111, 10000, 10000);
+	ASSERT_NE(NULL, srpc);
+
+	self->homa.unsched_bytes = 10000;
+	self->homa.max_unsched_bytes = 50000;
+	atomic_set(&self->homa.grant->sched_incoming, 0);
+	atomic_set(&self->homa.grant->smooth_thresh, 0);  /* force uninitialized */
+
+	/* First call at idle: smooth_thresh seeds to max_unsched_bytes. */
+	homa_message_out_init(srpc, 10001);
+	EXPECT_EQ(50000, atomic_read(&self->homa.grant->smooth_thresh));
+}
+TEST_F(homa_outgoing, homa_message_out_init__smooth_thresh_decays_under_load)
+{
+	struct homa_rpc *srpc;
+	int smooth_before, smooth_after;
+
+	srpc = unit_server_rpc(&self->hsk, UNIT_RCVD_ONE_PKT, self->client_ip,
+		self->server_ip, self->client_port, 1111, 10000, 10000);
+	ASSERT_NE(NULL, srpc);
+
+	self->homa.unsched_bytes = 10000;
+	self->homa.max_unsched_bytes = 50000;
+
+	/* Seed smooth_thresh at max_u. */
+	atomic_set(&self->homa.grant->smooth_thresh, 50000);
+	atomic_set(&self->homa.grant->sched_incoming, 0);
+
+	/* After one idle call: smooth barely moves (7/8*50000 + 1/8*50000
+	 * = 50000); stays at max_u. */
+	homa_message_out_init(srpc, 10001);
+	EXPECT_EQ(50000, atomic_read(&self->homa.grant->smooth_thresh));
+
+	/* Under full load (sched_incoming >= max_incoming): inst_thresh drops
+	 * to min_u = 10000.  After one call smooth moves one EWMA step:
+	 * 7/8 * 50000 + 1/8 * 10000 = 43750 + 1250 = 45000.
+	 */
+	atomic_set(&self->homa.grant->sched_incoming,
+		   self->homa.grant->max_incoming);
+	smooth_before = atomic_read(&self->homa.grant->smooth_thresh);
+	homa_message_out_init(srpc, 10001);
+	smooth_after = atomic_read(&self->homa.grant->smooth_thresh);
+	EXPECT_EQ(50000, smooth_before);
+	EXPECT_EQ(45000, smooth_after);  /* 7/8*50000 + 1/8*10000 */
+}
+TEST_F(homa_outgoing, homa_message_out_init__smooth_thresh_allows_msg_during_burst_onset)
+{
+	struct homa_rpc *srpc;
+
+	srpc = unit_server_rpc(&self->hsk, UNIT_RCVD_ONE_PKT, self->client_ip,
+		self->server_ip, self->client_port, 1111, 10000, 10000);
+	ASSERT_NE(NULL, srpc);
+
+	self->homa.unsched_bytes = 10000;
+	self->homa.max_unsched_bytes = 50000;
+
+	/* Seed smooth_thresh at 40000 (partially decayed from max). */
+	atomic_set(&self->homa.grant->smooth_thresh, 40000);
+	/* Simulate full load so inst_thresh = min_u = 10000. */
+	atomic_set(&self->homa.grant->sched_incoming,
+		   self->homa.grant->max_incoming);
+
+	/* A 35000-byte message: instantaneous threshold (10000) would reject
+	 * it, but the smoothed threshold (new = 7/8*40000 + 1/8*10000 =
+	 * 36250) still allows it through.
+	 */
+	EXPECT_EQ(0, homa_message_out_init(srpc, 35000));
+	EXPECT_EQ(35000, srpc->msgout.granted);  /* sent unscheduled */
+}
+TEST_F(homa_outgoing, homa_message_out_init__light_tailed_bypasses_ewma)
+{
+	struct homa_rpc *srpc;
+
+	srpc = unit_server_rpc(&self->hsk, UNIT_RCVD_ONE_PKT, self->client_ip,
+		self->server_ip, self->client_port, 1111, 10000, 10000);
+	ASSERT_NE(NULL, srpc);
+
+	self->homa.unsched_bytes = 10000;
+	self->homa.max_unsched_bytes = 50000;
+	atomic_set(&self->homa.grant->sched_incoming,
+		   self->homa.grant->max_incoming);
+	/* Seed smooth_thresh at an arbitrary intermediate value. */
+	atomic_set(&self->homa.grant->smooth_thresh, 25000);
+
+	/* Messages at or below unsched_bytes take the fast path and never
+	 * enter the adaptive/EWMA branch; smooth_thresh must not change
+	 * regardless of load pressure.  This models a light-tailed workload
+	 * where most messages are small enough to send without grants.
+	 */
+	EXPECT_EQ(0, homa_message_out_init(srpc, 1000));
+	EXPECT_EQ(1000, srpc->msgout.granted);
+
+	EXPECT_EQ(0, homa_message_out_init(srpc, 7000));
+	EXPECT_EQ(7000, srpc->msgout.granted);
+
+	EXPECT_EQ(0, homa_message_out_init(srpc, 10000));
+	EXPECT_EQ(10000, srpc->msgout.granted);
+
+	EXPECT_EQ(25000, atomic_read(&self->homa.grant->smooth_thresh));
+}
+TEST_F(homa_outgoing, homa_message_out_init__uniform_smooth_thresh_stable_at_half_load)
+{
+	struct homa_rpc *srpc;
+
+	srpc = unit_server_rpc(&self->hsk, UNIT_RCVD_ONE_PKT, self->client_ip,
+		self->server_ip, self->client_port, 1111, 10000, 10000);
+	ASSERT_NE(NULL, srpc);
+
+	self->homa.unsched_bytes = 10000;
+	self->homa.max_unsched_bytes = 50000;
+	/*
+	 * At half load the instantaneous threshold is:
+	 *   min_u + (max_u - min_u) * 0.5 = 10000 + 20000 = 30000.
+	 * A smooth_thresh already seeded at 30000 is at steady state:
+	 *   smooth = 7/8*30000 + 1/8*30000 = 30000 (unchanged).
+	 */
+	atomic_set(&self->homa.grant->sched_incoming,
+		   self->homa.grant->max_incoming / 2);
+	atomic_set(&self->homa.grant->smooth_thresh, 30000);
+
+	/* Below threshold: goes unscheduled; smooth_thresh stays 30000. */
+	EXPECT_EQ(0, homa_message_out_init(srpc, 25000));
+	EXPECT_EQ(25000, srpc->msgout.granted);
+	EXPECT_EQ(30000, atomic_read(&self->homa.grant->smooth_thresh));
+
+	/* Above threshold: goes scheduled (return 0 before peer state is
+	 * modified); smooth_thresh stays 30000.
+	 */
+	EXPECT_EQ(0, homa_message_out_init(srpc, 35000));
+	EXPECT_EQ(0, srpc->msgout.granted);
+	EXPECT_EQ(30000, atomic_read(&self->homa.grant->smooth_thresh));
+}
+TEST_F(homa_outgoing, homa_message_out_init__uniform_smooth_thresh_converges_under_full_load)
+{
+	struct homa_rpc *srpc;
+
+	srpc = unit_server_rpc(&self->hsk, UNIT_RCVD_ONE_PKT, self->client_ip,
+		self->server_ip, self->client_port, 1111, 10000, 10000);
+	ASSERT_NE(NULL, srpc);
+
+	self->homa.unsched_bytes = 10000;
+	self->homa.max_unsched_bytes = 50000;
+	atomic_set(&self->homa.grant->sched_incoming,
+		   self->homa.grant->max_incoming);
+	atomic_set(&self->homa.grant->smooth_thresh, 50000);
+
+	/*
+	 * Under sustained full load inst_thresh collapses to min_u = 10000.
+	 * smooth decays geometrically by α = 1/8 each message:
+	 *   smooth = smooth - (smooth >> 3) + (10000 >> 3)
+	 * Step 1: 50000 - 6250 + 1250 = 45000; 48000 > 45000 → scheduled.
+	 * Step 2: 45000 - 5625 + 1250 = 40625; 48000 > 40625 → scheduled.
+	 * Step 3: 40625 - 5078 + 1250 = 36797; 48000 > 36797 → scheduled.
+	 * Models a uniform workload where large messages drive the threshold
+	 * down until they enter the grant path.
+	 */
+	EXPECT_EQ(0, homa_message_out_init(srpc, 48000));
+	EXPECT_EQ(0, srpc->msgout.granted);
+	EXPECT_EQ(45000, atomic_read(&self->homa.grant->smooth_thresh));
+
+	EXPECT_EQ(0, homa_message_out_init(srpc, 48000));
+	EXPECT_EQ(0, srpc->msgout.granted);
+	EXPECT_EQ(40625, atomic_read(&self->homa.grant->smooth_thresh));
+
+	EXPECT_EQ(0, homa_message_out_init(srpc, 48000));
+	EXPECT_EQ(0, srpc->msgout.granted);
+	EXPECT_EQ(36797, atomic_read(&self->homa.grant->smooth_thresh));
 }
 #endif /* See strip.py */
 TEST_F(homa_outgoing, homa_message_out_init__mtu_too_small)

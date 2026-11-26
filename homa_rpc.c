@@ -314,6 +314,19 @@ void homa_rpc_end(struct homa_rpc *rpc)
 	 */
 	if (rpc->msgin.length >= 0)
 		homa_grant_unmanage_rpc(rpc);
+
+	/* Release the per-peer unscheduled budget we reserved when the
+	 * outgoing message was sent without grants (see homa_effective_unsched).
+	 * rpc->msgout.granted == rpc->msgout.length means the message was sent
+	 * fully unscheduled. Guard against an uninitialised msgout (length < 0).
+	 */
+	if (rpc->msgout.length > 0 &&
+	    rpc->msgout.granted == rpc->msgout.length &&
+	    rpc->route) {
+		atomic_sub(rpc->msgout.length,
+			   &rpc->route->peer->unsched_outstanding);
+		atomic_dec(&rpc->route->peer->unsched_flow_count);
+	}
 #endif /* See strip.py */
 
 	/* Unlink from all lists, so no-one will ever find this RPC again. */

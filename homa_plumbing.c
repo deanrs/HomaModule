@@ -82,7 +82,7 @@ static const struct proto_ops homav6_proto_ops = {
 	.set_peek_off	   = sk_set_peek_off,
 };
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 1, 0)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 0, 0)
 #else
 /**
  * homa_recvmsg_proto() - Adapts homa_recvmsg to kernels where
@@ -122,7 +122,7 @@ static struct proto homa_prot = {
 	.setsockopt	   = homa_setsockopt,
 	.getsockopt	   = homa_getsockopt,
 	.sendmsg	   = homa_sendmsg,
-#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 1, 0)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 0, 0)
 	.recvmsg	   = homa_recvmsg,
 #else
 	.recvmsg	   = homa_recvmsg_proto,
@@ -142,7 +142,7 @@ static struct proto homav6_prot = {
 	.setsockopt	   = homa_setsockopt,
 	.getsockopt	   = homa_getsockopt,
 	.sendmsg	   = homa_sendmsg,
-#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 1, 0)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 0, 0)
 	.recvmsg	   = homa_recvmsg,
 #else
 	.recvmsg	   = homa_recvmsg_proto,
@@ -402,6 +402,13 @@ struct ctl_table homa_ctl_table[] = {
 		.proc_handler	= homa_dointvec
 	},
 	{
+		.procname	= "max_unsched_bytes",
+		.data		= OFFSET(max_unsched_bytes),
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= homa_dointvec
+	},
+	{
 		.procname	= "unsched_cutoffs",
 		.data		= OFFSET(unsched_cutoffs),
 		.maxlen		= HOMA_MAX_PRIORITIES * sizeof(int),
@@ -436,7 +443,9 @@ static const u16 header_lengths[] = {
 	sizeof(struct homa_cutoffs_hdr),
 	sizeof(struct homa_freeze_hdr),
 	sizeof(struct homa_need_ack_hdr),
-	sizeof(struct homa_ack_hdr)
+	sizeof(struct homa_ack_hdr),
+	sizeof(struct homa_start_msg_hdr),
+	sizeof(struct homa_revoke_hdr)
 };
 #else /* See strip.py */
 static const u16 header_lengths[] = {
@@ -448,7 +457,9 @@ static const u16 header_lengths[] = {
 	0,
 	0,
 	sizeof(struct homa_need_ack_hdr),
-	sizeof(struct homa_ack_hdr)
+	sizeof(struct homa_ack_hdr),
+	0,
+	0
 };
 #endif /* See strip.py */
 
@@ -521,7 +532,7 @@ int __init homa_load(void)
 
 	/* Detect size changes in uAPI structs. */
 	BUILD_BUG_ON(sizeof(struct homa_sendmsg_args) != 24);
-	BUILD_BUG_ON(sizeof(struct homa_recvmsg_args) != 88);
+	BUILD_BUG_ON(sizeof(struct homa_recvmsg_args) != 520);
 #ifndef __STRIP__ /* See strip.py */
 	BUILD_BUG_ON(sizeof(struct homa_abort_args) != 32);
 #endif /* See strip.py */
@@ -1981,6 +1992,8 @@ int homa_dointvec(const struct ctl_table *table, int write,
 			homa->tx_page_pool_min_kb = 0;
 		if (homa->unsched_bytes < 0)
 			homa->unsched_bytes = 0;
+		if (homa->max_unsched_bytes < 0)
+			homa->max_unsched_bytes = 0;
 		/* unsched_cutoffs:     no constraints */
 		if (homa->wmem_max < 1000)
 			homa->wmem_max = 1000;

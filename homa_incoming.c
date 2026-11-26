@@ -637,6 +637,16 @@ void homa_dispatch_pkts(struct sk_buff *skb)
 			INC_METRIC(packets_received[ACK - DATA], 1);
 			homa_ack_pkt(skb, hsk, rpc);
 			break;
+#ifndef __STRIP__ /* See strip.py */
+		case START_MSG:
+			INC_METRIC(packets_received[START_MSG - DATA], 1);
+			homa_start_msg_pkt(skb, rpc);
+			break;
+		case REVOKE:
+			INC_METRIC(packets_received[REVOKE - DATA], 1);
+			homa_revoke_pkt(skb, rpc);
+			break;
+#endif /* See strip.py */
 		default:
 			INC_METRIC(unknown_packet_types, 1);
 			goto discard;
@@ -820,6 +830,31 @@ void homa_grant_pkt(struct sk_buff *skb, struct homa_rpc *rpc)
 		homa_xmit_data(rpc);
 	}
 done:
+	consume_skb(skb);
+}
+
+/**
+ * homa_revoke_pkt() - Handler for incoming REVOKE packets.
+ * @skb:     Incoming packet; size already verified large enough for header.
+ *           This function now owns the packet.
+ * @rpc:     Information about the RPC corresponding to this packet.
+ *           Must be locked by caller.
+ */
+void homa_revoke_pkt(struct sk_buff *skb, struct homa_rpc *rpc)
+	__must_hold(rpc->bucket->lock)
+{
+	struct homa_revoke_hdr *h = (struct homa_revoke_hdr *)skb->data;
+	u32 revoke_offset = ntohl(h->offset);
+
+	tt_record3("processing REVOKE for id %llu, offset %d, current granted %d",
+		   homa_local_id(h->common.sender_id), revoke_offset,
+		   rpc->msgout.granted);
+	rpc->silent_ticks = 0;
+	if (rpc->state == RPC_OUTGOING) {
+		if (revoke_offset < (u32)rpc->msgout.granted)
+			rpc->msgout.granted = revoke_offset;
+		/* homa_xmit_data will stop naturally at the new boundary */
+	}
 	consume_skb(skb);
 }
 #endif /* See strip.py */

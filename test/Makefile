@@ -93,6 +93,7 @@ LINUX_OBJS := $(shell ./linux_objs $(KDIR)/include/generated/uapi/linux/version.
 OTHER_SRCS := ccutils.cc \
 	      main.c \
 	      mock.c \
+	      percpu_stubs.c \
 	      utils.c
 OTHER_OBJS := $(patsubst %.c,%.o,$(patsubst %.cc,%.o,$(OTHER_SRCS)))
 
@@ -128,10 +129,10 @@ dummyFile:
 # Note: Without -O2 there will be strange compiler errors such as
 # 'asm operand 2 probably does not match constraints'.
 rhashtable%.o: rhashtable%.c
-	$(CC) -c $(CFLAGS) -O2 -fno-sanitize=address $< -o $@
+	$(CC) -c $(CFLAGS) -O2 -fno-sanitize=address -Wno-pointer-sign -Wno-unused-function $< -o $@
 
 xxhash%.o: xxhash%.c
-	$(CC) -c $(CFLAGS) -O2 -fno-sanitize=address $< -o $@
+	$(CC) -c $(CFLAGS) -O2 -fno-sanitize=address -Wno-pointer-sign $< -o $@
 
 unit: $(OBJS)
 	$(CXX) $(CFLAGS) $^ -o $@

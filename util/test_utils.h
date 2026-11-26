@@ -57,14 +57,24 @@ extern void    split(const char *s, char sep, std::vector<std::string> &dest);
 extern double  to_seconds(uint64_t cycles);
 
 /**
- * rdtsc(): return the current value of the fine-grain CPU cycle counter
- * (accessed via the RDTSC instruction).
+ * rdtsc(): return the current value of the fine-grain CPU cycle counter.
+ * Uses RDTSC on x86; uses the virtual timer counter (cntvct_el0) on arm64.
  */
 inline static uint64_t rdtsc(void)
 {
+#if defined(__x86_64__) || defined(__i386__)
 	uint32_t lo, hi;
 	__asm__ __volatile__("rdtsc" : "=a" (lo), "=d" (hi));
 	return (((uint64_t)hi << 32) | lo);
+#elif defined(__aarch64__)
+	uint64_t val;
+	__asm__ __volatile__("mrs %0, cntvct_el0" : "=r" (val));
+	return val;
+#else
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#endif
 }
 
 /**

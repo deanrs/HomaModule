@@ -374,7 +374,7 @@ struct net_offload tcp_offload;
 struct net_offload tcp_v6_offload;
 
 static struct hrtimer_clock_base clock_base;
-struct task_struct *current_task = &mock_task;
+struct task_struct *mock_current_task = &mock_task;
 unsigned long ex_handler_refcount;
 struct net init_net;
 unsigned long volatile jiffies = 1100;
@@ -386,8 +386,8 @@ unsigned long vmemmap_base;
 kmem_buckets kmalloc_caches[NR_KMALLOC_TYPES];
 #endif
 unsigned long random_kmalloc_seed;
-int __preempt_count;
-int cpu_number = 1;
+int mock_preempt_count;
+int mock_cpu_number = 1;
 char sock_flow_table[RPS_SOCK_FLOW_TABLE_SIZE(1024)];
 struct net_hotdata net_hotdata = {
 	.rps_cpu_mask = 0x1f,
@@ -1320,6 +1320,7 @@ int netif_receive_skb(struct sk_buff *skb)
 void __netif_schedule(struct Qdisc *q)
 {}
 
+#undef preempt_count_add
 void preempt_count_add(int val)
 {
 	int i;
@@ -1328,6 +1329,7 @@ void preempt_count_add(int val)
 		preempt_disable();
 }
 
+#undef preempt_count_sub
 void preempt_count_sub(int val)
 {
 	int i;
@@ -2375,14 +2377,21 @@ void mock_preempt_disable()
 
 void mock_preempt_enable()
 {
-	if (mock_preempt_disables == 0)
+	if (mock_preempt_disables > 0) {
+		mock_preempt_disables--;
+	} else if (percpu_stubs_drain_preempt()) {
+		/* Disable came via raw __preempt_count_add path (kernel inline
+		 * functions compiled before mock.h, e.g. bit_spin_lock in
+		 * rhashtable). percpu_stubs_drain_preempt() balanced it.
+		 */
+	} else {
 		FAIL(" preempt_enable invoked without preempt_disable");
-	mock_preempt_disables--;
+	}
 }
 
 int mock_processor_id()
 {
-	return cpu_number;
+	return mock_cpu_number;
 }
 
 void mock_put_page(struct page *page)
@@ -2676,7 +2685,7 @@ void mock_set_clock_vals(u64 t, ...)
  */
 void mock_set_core(int num)
 {
-	cpu_number = num;
+	mock_cpu_number = num;
 }
 
 /**
@@ -2759,6 +2768,14 @@ struct sk_buff *mock_skb_alloc(struct in6_addr *saddr, struct in6_addr *daddr,
 		case ACK:
 			header_size = sizeof(struct homa_ack_hdr);
 			break;
+#ifndef __STRIP__ /* See strip.py */
+		case START_MSG:
+			header_size = sizeof(struct homa_start_msg_hdr);
+			break;
+		case REVOKE:
+			header_size = sizeof(struct homa_revoke_hdr);
+			break;
+#endif /* See strip.py */
 		default:
 			header_size = sizeof(struct homa_common_hdr);
 			break;
@@ -2996,8 +3013,8 @@ void mock_teardown(void)
 	}
 	mock_rcu_free();
 
-	cpu_number = 1;
-	current_task = &mock_task;
+	mock_cpu_number = 1;
+	mock_current_task = &mock_task;
 	mock_alloc_page_errors = 0;
 	mock_alloc_skb_errors = 0;
 	mock_cmpxchg_errors = 0;
@@ -3184,6 +3201,11 @@ void mock_teardown(void)
 		FAIL(" %d preempt_disables still active after test",
 				mock_preempt_disables);
 	mock_preempt_disables = 0;
+
+	if (percpu_stubs_get_preempt_count() != 0)
+		FAIL(" %d raw preempt_count imbalance after test",
+				percpu_stubs_get_preempt_count());
+	percpu_stubs_reset_preempt();
 
 #ifndef __STRIP__ /* See strip.py */
 	memset(homa_metrics, 0, sizeof(homa_metrics));

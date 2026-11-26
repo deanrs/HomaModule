@@ -35,7 +35,11 @@ enum homa_packet_type {
 #endif /* See strip.py */
 	NEED_ACK           = 0x17,
 	ACK                = 0x18,
-	MAX_OP             = 0x18,
+#ifndef __STRIP__ /* See strip.py */
+	START_MSG         = 0x19,
+	REVOKE            = 0x1a,
+#endif /* See strip.py */
+	MAX_OP             = 0x1a,
 	/* If you add a new type here, you must also do the following:
 	 * 1. Change MAX_OP so it is the highest valid opcode
 	 * 2. Add support for the new opcode in homa_print_packet,
@@ -473,6 +477,46 @@ struct homa_ack_hdr {
 	/** @acks: Info about RPCs that are no longer active. */
 	struct homa_ack acks[HOMA_MAX_ACKS_PER_PKT];
 } __packed;
+
+#ifndef __STRIP__ /* See strip.py */
+/**
+ * struct homa_start_msg_hdr - Wire format for START_MSG packets.
+ *
+ * A START_MSG packet is sent to begin the transmission of a scheduled
+ * message, so that the receiver knows that the message exists and can begin
+ * sending GRANTs for the message. The client will not sent any DATA packets
+ * for the message until it receives GRANTs. START_MSG packets are not used for
+ * unscheduled messages: the sender sends DATA packets without waiting for
+ * GRANTs.
+ */
+struct homa_start_msg_hdr {
+	/** @common: Fields common to all packet types. */
+	struct homa_common_hdr common;
+
+	/** @msg_length: Number of bytes in the message. */
+	__be32 msg_length;
+} __packed;
+
+/**
+ * struct homa_revoke_hdr - Wire format for REVOKE packets.
+ *
+ * A REVOKE is sent by the receiver to roll back a previously issued grant.
+ * The sender must not transmit data beyond @offset; bytes already sent above
+ * @offset may be discarded by the receiver.  Sent when a higher-priority RPC
+ * displaces this one from the active grant set, freeing up incoming budget.
+ */
+struct homa_revoke_hdr {
+	/** @common: Fields common to all packet types. */
+	struct homa_common_hdr common;
+
+	/**
+	 * @offset: The receiver will not accept data at or beyond this offset.
+	 * The sender should treat this as the new upper bound for
+	 * msgout.granted.
+	 */
+	__be32 offset;
+} __packed;
+#endif /* See strip.py */
 
 /**
  * homa_local_id(): given an RPC identifier from an input packet (which

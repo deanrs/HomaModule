@@ -11,8 +11,131 @@
 #include "homa_wire.h"
 
 #ifndef __STRIP__ /* See strip.py */
+#include "homa_grant.h"
 #include "homa_hijack.h"
 #include "homa_qdisc.h"
+#endif /* See strip.py */
+
+/**
+ * homa_effective_unsched() - Compute an initial msgout.granted value for a
+ * new outgoing message, respecting Homa's binary protocol semantics.
+ *
+ * Homa has exactly two transmission modes:
+ *   granted = length  -> message is "fully unscheduled": sender blasts all
+ *                        bytes immediately; no START_MSG, no grants needed.
+ *   granted = 0       -> message is "fully scheduled": sender emits START_MSG
+ *                        to wake the receiver's grant engine, then waits for
+ *                        GRANT packets before transmitting any data.
+ *
+ * This function returns one of those two values based on an adaptive
+ * threshold.  When the network is lightly loaded (few incoming grants
+ * outstanding), the threshold scales up toward @max_unsched_bytes so that
+ * medium/large messages can skip the grant round-trip.  Under load the
+ * threshold falls back to @unsched_bytes, restoring incast protection.
+ *
+ * A per-flow budget prevents incast when multiple concurrent flows all
+ * decide to send unscheduled simultaneously: the available budget per flow
+ * is @max_unsched_bytes / N where N is the number of flows currently
+ * sending unscheduled data to @peer (@peer->unsched_flow_count + 1).
+ * This self-scales across link speeds and flow counts without any sysctl
+ * change: 1 flow gets the full budget; 10 flows each get one tenth.
+ *
+ * The load signal (@grant->sched_incoming — grant-committed bytes only, not
+ * unscheduled bytes already in-flight) is normalised against @max_incoming.
+ *
+ * @homa:    Homa instance; uses unsched_bytes, max_unsched_bytes, grant.
+ * @peer:    Destination peer for this message.
+ * @length:  Total byte count of the outgoing message.
+ * Return:   @length if the message should be sent fully unscheduled,
+ *           0 if it should go through the grant/START_MSG path.
+ */
+#ifndef __STRIP__ /* See strip.py */
+static int homa_effective_unsched(struct homa *homa, struct homa_peer *peer,
+				  int length)
+{
+	int min_u = homa->unsched_bytes;
+	int max_u = homa->max_unsched_bytes;
+	int total_in, max_in, threshold;
+
+	/* Fast path: message fits within the conservative base threshold. */
+	if (length <= min_u)
+		goto send_unscheduled;
+
+	/* Compute the adaptive unscheduled threshold. */
+	if (max_u <= min_u) {
+		threshold = min_u;
+	} else {
+		total_in = atomic_read(&homa->grant->sched_incoming);
+		max_in   = homa->grant->max_incoming;
+
+		if (total_in <= 0)
+			threshold = max_u;
+		else if (total_in >= max_in)
+			threshold = min_u;
+		else
+			/* Linear interpolation: max_u at idle, min_u at capacity. */
+			threshold = min_u + (int)(((long long)(max_u - min_u) *
+						   (max_in - total_in)) / max_in);
+
+		/*
+		 * Apply EWMA smoothing (α = 1/8) to soften snap-to-min_u
+		 * under transient load spikes.  Under sustained load the
+		 * EWMA still converges to min_u — that is intentional.
+		 *
+		 * The update is a racy read-modify-set: multiple concurrent
+		 * callers produce a noisy approximation, which is acceptable
+		 * for this soft heuristic.  No lock is needed.
+		 */
+		{
+			int smooth = atomic_read(&homa->grant->smooth_thresh);
+
+			if (unlikely(smooth == 0))
+				smooth = threshold;
+			else
+				smooth = smooth - (smooth >> 3) + (threshold >> 3);
+			atomic_set(&homa->grant->smooth_thresh, smooth);
+			threshold = smooth;
+		}
+	}
+
+	/*
+	 * Preserve the binary protocol semantics: either send everything
+	 * unscheduled (granted = length, no START_MSG) or go fully through
+	 * the grant path (granted = 0, START_MSG triggers receiver grants).
+	 */
+	if (length > threshold)
+		return 0;
+
+	/*
+	 * Per-flow incast guard: divide max_unsched_bytes evenly across
+	 * all flows currently sending unscheduled data to this peer.
+	 * With N concurrent flows each gets max_u/N, so the per-flow
+	 * budget shrinks automatically under load — no sysctl change needed.
+	 * This works across link speeds: on 100GbE with 1 flow the full
+	 * budget is available; on 2.5GbE with 10 flows each gets 1/10th.
+	 *
+	 * The aggregate cap (unsched_outstanding > max_u) is a secondary
+	 * guard against races where multiple senders read flow_count before
+	 * any of them increments it.
+	 *
+	 * Note: both checks are racy (no lock), but the worst case is a
+	 * brief over-commit of at most one message per racing sender, which
+	 * is bounded and self-correcting.
+	 */
+	{
+		int flows = atomic_read(&peer->unsched_flow_count) + 1;
+		if (length > max_u / flows)
+			return 0;
+	}
+	if (atomic_read(&peer->unsched_outstanding) + length > max_u)
+		return 0;
+
+send_unscheduled:
+	/* Account for the unscheduled bytes and flow we are about to send. */
+	atomic_inc(&peer->unsched_flow_count);
+	atomic_add(length, &peer->unsched_outstanding);
+	return length;
+}
 #endif /* See strip.py */
 
 /**
@@ -48,7 +171,9 @@ int homa_message_out_init(struct homa_rpc *rpc, int length)
 	rpc->msgout.granted = rpc->msgout.unscheduled;
 	rpc->msgout.priority = homa_unsched_priority(rpc->hsk->homa,
 						     rpc->route->peer,
-						     rpc->msgout.length);
+						     length);
+	rpc->msgout.granted = homa_effective_unsched(rpc->hsk->homa,
+						     rpc->route->peer, length);
 #endif /* See strip.py */
 	rpc->msgout.init_time = homa_clock();
 
