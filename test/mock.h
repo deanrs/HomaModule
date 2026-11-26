@@ -297,6 +297,7 @@ extern int mock_preempt_count;
 extern int  percpu_stubs_get_preempt_count(void);
 extern int  percpu_stubs_drain_preempt(void);
 extern void percpu_stubs_reset_preempt(void);
+extern void percpu_stubs_set_cpu(int n);
 
 /* The kernel's rhashtable_init / rhashtable_init_noprof macros wrap calls in
  * alloc-tag + lock_class_key machinery that calls the 3-arg

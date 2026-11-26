@@ -20,3 +20,10 @@ int percpu_stubs_drain_preempt(void)
 	return 0;
 }
 void percpu_stubs_reset_preempt(void) { __preempt_count = 0; }
+
+/* Keep cpu_number in sync with mock_cpu_number.  Production timetrace code
+ * reads cpu_number directly (no mock.h #define in scope), so it always sees
+ * this stub variable.  Call percpu_stubs_set_cpu() from mock.c wherever
+ * mock_cpu_number changes.
+ */
+void percpu_stubs_set_cpu(int n) { cpu_number = n; }

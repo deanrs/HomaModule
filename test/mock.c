@@ -2686,6 +2686,7 @@ void mock_set_clock_vals(u64 t, ...)
 void mock_set_core(int num)
 {
 	mock_cpu_number = num;
+	percpu_stubs_set_cpu(num);
 }
 
 /**
@@ -3014,6 +3015,7 @@ void mock_teardown(void)
 	mock_rcu_free();
 
 	mock_cpu_number = 1;
+	percpu_stubs_set_cpu(1);
 	mock_current_task = &mock_task;
 	mock_alloc_page_errors = 0;
 	mock_alloc_skb_errors = 0;
