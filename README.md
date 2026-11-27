@@ -1,3 +1,24 @@
+## Branch: gc-adaptive-scheduling
+
+This branch contains targeted fixes and extensions to Homa's unscheduled-bytes grant mechanism, developed on kernel 7.0.14-23-pve (Proxmox, Intel NUC hardware, 2.5 GbE).
+
+### Fixes
+
+**`homa_timer.c` — `cond_resched()` replaces `schedule()` in per-RPC loop**
+`schedule()` unconditionally yields the CPU on every 10th RPC iteration. Under CPU saturation with many concurrent sockets this stalls the grant machinery, creating a feedback loop where senders back up and the timer falls further behind. `cond_resched()` yields only when `need_resched()` is set. See [issue #157](https://github.com/PlatformLab/HomaModule/issues/157).
+
+**`homa_rpc.c` / `homa_outgoing.c` — `sent_unscheduled` flag**
+`homa_rpc_end()` inferred whether a message used the unscheduled path by testing `msgout.granted == msgout.length`. This is a false positive: `homa_grant_pkt()` caps the final grant to `msgout.length`, so a fully-scheduled message satisfies the same condition. This caused `unsched_outstanding` and `unsched_flow_count` to undercount, corrupting the adaptive threshold signal. Fix: `bool sent_unscheduled` set at RPC init time.
+
+**`homa_utils.c` — `max_unsched_bytes` defaults to 0**
+Previously defaulted to 400,000 bytes, silently enabling the adaptive threshold at all times including low-load conditions and unit tests. Default is now 0 (adaptive disabled until set via sysctl), making the behaviour explicit.
+
+### New mechanism: per-flow unscheduled budget (`unsched_flow_count`)
+
+Added `atomic_t unsched_flow_count` to `struct homa_peer`. `homa_effective_unsched()` now divides `max_unsched_bytes` by `(unsched_flow_count + 1)`, bounding each concurrent sender's unscheduled window to `max_unsched_bytes / N`. This prevents incast when multiple senders simultaneously decide to blast unscheduled data at the same receiver — analogous to per-thread eden-space allocation in generational GC. With `max_unsched_bytes=1MB`, incast protection holds across all tested concurrency levels with no regression on bulk or tail-latency benchmarks.
+
+---
+
 This repo contains an implementation of the Homa transport protocol as a Linux kernel module.
 
 - For more information on Homa in general, see the [Homa
