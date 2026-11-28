@@ -1626,6 +1626,130 @@ TEST_F(homa_outgoing, homa_xmit_data__metrics_for_server_rpc)
 }
 #endif /* See strip.py */
 
+#ifndef __STRIP__ /* See strip.py */
+TEST_F(homa_outgoing, homa_xmit_data__pacing_disabled_by_default)
+{
+	/* pace_max_backlog_cycles is 0 by default; pacing must be skipped
+	 * even if pace_link_idle_time is far in the future.
+	 */
+	struct homa_rpc *crpc = unit_client_rpc(&self->hsk,
+			UNIT_OUTGOING, self->client_ip, self->server_ip,
+			self->server_port, self->client_id, 4000, 1000);
+
+	EXPECT_EQ(0, self->homa.pace_max_backlog_cycles);
+	atomic64_set(&self->homa.pace_link_idle_time, mock_clock + 1000000);
+
+	unit_log_clear();
+	homa_rpc_lock(crpc);
+	homa_xmit_data(crpc);
+	homa_rpc_unlock(crpc);
+
+	/* Packets must be sent regardless of link_idle_time */
+	EXPECT_STREQ("xmit DATA 1400@0; "
+		     "xmit DATA 1400@1400; "
+		     "xmit DATA 1200@2800", unit_log_get());
+	EXPECT_EQ(4000, crpc->msgout.next_xmit_offset);
+	EXPECT_TRUE(list_empty(&self->homa.pace_blocked));
+}
+
+TEST_F(homa_outgoing, homa_xmit_data__pacing_defers_when_backlog_full)
+{
+	/* When pace_link_idle_time > now + pace_max_backlog_cycles, the RPC
+	 * must be deferred rather than transmitted.
+	 */
+	struct homa_rpc *crpc = unit_client_rpc(&self->hsk,
+			UNIT_OUTGOING, self->client_ip, self->server_ip,
+			self->server_port, self->client_id, 4000, 1000);
+	int refs_before;
+
+	self->homa.pace_max_backlog_cycles = 500;
+
+	/* Simulate a full NIC queue: idle time is 1000 cycles in the future,
+	 * exceeding the 500-cycle backlog limit.
+	 */
+	atomic64_set(&self->homa.pace_link_idle_time, mock_clock + 1000);
+	refs_before = refcount_read(&crpc->refs);
+
+	unit_log_clear();
+	homa_rpc_lock(crpc);
+	homa_xmit_data(crpc);
+	homa_rpc_unlock(crpc);
+
+	/* No packets should have been transmitted */
+	EXPECT_STREQ("", unit_log_get());
+	EXPECT_EQ(0, crpc->msgout.next_xmit_offset);
+
+	/* RPC must be in pace_blocked and hold an extra ref */
+	EXPECT_FALSE(list_empty(&self->homa.pace_blocked));
+	EXPECT_EQ(refs_before + 1, refcount_read(&crpc->refs));
+
+	/* Cleanup: remove RPC from pace_blocked to avoid use-after-free */
+	spin_lock_bh(&self->homa.pace_lock);
+	list_del_init(&crpc->pace_links);
+	spin_unlock_bh(&self->homa.pace_lock);
+	homa_rpc_put(crpc);
+}
+
+TEST_F(homa_outgoing, homa_xmit_data__pacing_sends_when_queue_clear)
+{
+	/* When pace_link_idle_time <= now + pace_max_backlog_cycles, pacing
+	 * must not defer and packets must be sent normally.
+	 */
+	struct homa_rpc *crpc = unit_client_rpc(&self->hsk,
+			UNIT_OUTGOING, self->client_ip, self->server_ip,
+			self->server_port, self->client_id, 4000, 1000);
+
+	self->homa.pace_max_backlog_cycles = 5000;
+
+	/* NIC queue is within budget: idle_time <= now + max_backlog */
+	atomic64_set(&self->homa.pace_link_idle_time, mock_clock + 100);
+
+	unit_log_clear();
+	homa_rpc_lock(crpc);
+	homa_xmit_data(crpc);
+	homa_rpc_unlock(crpc);
+
+	EXPECT_STREQ("xmit DATA 1400@0; "
+		     "xmit DATA 1400@1400; "
+		     "xmit DATA 1200@2800", unit_log_get());
+	EXPECT_EQ(4000, crpc->msgout.next_xmit_offset);
+	EXPECT_TRUE(list_empty(&self->homa.pace_blocked));
+}
+
+TEST_F(homa_outgoing, homa_xmit_data__pacing_updates_idle_time)
+{
+	/* After a successful send, pace_link_idle_time must advance by
+	 * the transmission time of the packet (cycles for data bytes +
+	 * HOMA_ETH_FRAME_OVERHEAD, shifted down by 20 from cycles_per_mibyte).
+	 *
+	 * With tsc_khz=1000000 and link_mbps=25000:
+	 *   cycles_per_mibyte = 8 * 1000000 * 2^20 / (1000 * 25000) = 335544
+	 * Sending 4000 bytes (+24 overhead = 4024 bytes):
+	 *   cycles = 335544 * 4024 >> 20 = 1288
+	 * With mock_clock=10000 and idle_time=0:
+	 *   new_idle = max(0, 10000) + 1288 = 11288
+	 */
+	struct homa_rpc *crpc = unit_client_rpc(&self->hsk,
+			UNIT_OUTGOING, self->client_ip, self->server_ip,
+			self->server_port, self->client_id, 4000, 1000);
+
+	/* Set pacing fields directly (avoid calling sysctl_changed which
+	 * would zero pace_cycles_per_mibyte since pace_max_backlog_ns=0).
+	 */
+	self->homa.pace_cycles_per_mibyte = 335544;
+	self->homa.pace_max_backlog_cycles = 1000000; /* large: no deferral */
+	atomic64_set(&self->homa.pace_link_idle_time, 0);
+
+	homa_rpc_lock(crpc);
+	homa_xmit_data(crpc);
+	homa_rpc_unlock(crpc);
+
+	/* idle_time must have advanced past mock_clock (10000) */
+	EXPECT_LT(10000ULL, atomic64_read(&self->homa.pace_link_idle_time));
+	EXPECT_GT(100000ULL, atomic64_read(&self->homa.pace_link_idle_time));
+}
+#endif /* See strip.py */
+
 TEST_F(homa_outgoing, homa_resend_data__basics)
 {
 	struct homa_rpc *crpc;

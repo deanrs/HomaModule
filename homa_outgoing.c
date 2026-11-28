@@ -760,6 +760,74 @@ void homa_xmit_unknown(struct sk_buff *skb, struct homa_sock *hsk)
 	}
 }
 
+#ifndef __STRIP__ /* See strip.py */
+/**
+ * homa_xmit_start_msg() - Emit a START_MSG packet for a scheduled outgoing
+ * message (this will trigger grant generation on the receiver).
+ * @rpc:      RPC for which to emit the packet. homa_message_out_init
+ *            must have been invoked.
+ * @length:   Number of bytes in outgoing message.
+ */
+void homa_xmit_start_msg(struct homa_rpc *rpc, int length)
+	__must_hold(rpc->bucket->lock)
+{
+	struct homa_start_msg_hdr h;
+
+	memset(&h, 0, sizeof(h));
+	h.msg_length = htonl(length);
+	tt_record4("Sending START_MSG to 0x%x:%d for id %llu, length %d",
+		   tt_addr(rpc->route->peer->addr), rpc->hsk->port, rpc->id,
+		   rpc->msgout.length);
+	homa_xmit_control(START_MSG, &h, sizeof(h), rpc);
+}
+#endif /* See strip.py */
+
+#ifndef __STRIP__ /* See strip.py */
+/**
+ * homa_pace_update_idle() - Update homa->pace_link_idle_time to account
+ * for bytes that were just sent. Uses a CAS loop to handle concurrent
+ * updates from multiple cores.
+ * @homa:   Global Homa data.
+ * @bytes:  Number of data bytes in the packet just sent; wire overhead
+ *          (HOMA_ETH_FRAME_OVERHEAD) is added internally.
+ */
+static void homa_pace_update_idle(struct homa *homa, int bytes)
+{
+	u64 idle, new_idle, clock;
+	u64 cycles = (u64)homa->pace_cycles_per_mibyte *
+		     (u32)(bytes + HOMA_ETH_FRAME_OVERHEAD);
+
+	cycles >>= 20;
+	while (1) {
+		clock = homa_clock();
+		idle = atomic64_read(&homa->pace_link_idle_time);
+		new_idle = (idle < clock ? clock : idle) + cycles;
+		if (atomic64_cmpxchg_relaxed(&homa->pace_link_idle_time,
+					     idle, new_idle) == idle)
+			break;
+	}
+}
+
+/**
+ * homa_pace_defer() - Add an RPC to the pacer's work queue because the
+ * NIC TX queue exceeds the maximum allowed backlog. Called from
+ * homa_xmit_data with the RPC bucket lock held.
+ * @rpc:   RPC to defer.
+ */
+static void homa_pace_defer(struct homa_rpc *rpc)
+{
+	struct homa *homa = rpc->hsk->homa;
+
+	spin_lock_bh(&homa->pace_lock);
+	if (list_empty(&rpc->pace_links)) {
+		homa_rpc_hold(rpc);
+		list_add_tail(&rpc->pace_links, &homa->pace_blocked);
+		homa_pace_arm_timer(homa);
+	}
+	spin_unlock_bh(&homa->pace_lock);
+}
+#endif /* See strip.py */
+
 /**
  * homa_xmit_data() - If an RPC has outbound data packets that are permitted
  * to be transmitted according to the scheduling mechanism, arrange for
@@ -771,6 +839,9 @@ void homa_xmit_data(struct homa_rpc *rpc)
 	__must_hold(rpc->bucket->lock)
 {
 	u32 xmit_offset, end;
+#ifndef __STRIP__ /* See strip.py */
+	struct homa *homa = rpc->hsk->homa;
+#endif /* See strip.py */
 
 	while (rpc->state != RPC_DEAD) {
 		xmit_offset = rpc->msgout.next_xmit_offset;
@@ -779,6 +850,19 @@ void homa_xmit_data(struct homa_rpc *rpc)
 			tt_record3("homa_xmit_data stopping at offset %d for id %u: granted is %d",
 				   xmit_offset, rpc->id, rpc->msgout.granted);
 			break;
+		}
+
+		/* Pacing: if the NIC TX queue exceeds our max backlog, hand
+		 * off to the pacer thread rather than sending now. This
+		 * prevents r8152-class single-queue NICs from dropping large
+		 * unscheduled bursts.
+		 */
+		if (homa->pace_max_backlog_cycles > 0 &&
+		    !homa_qdisc_active(homa) &&
+		    (s64)(atomic64_read(&homa->pace_link_idle_time) -
+			  homa_clock() - homa->pace_max_backlog_cycles) > 0) {
+			homa_pace_defer(rpc);
+			return;
 		}
 #endif /* See strip.py */
 
@@ -816,6 +900,9 @@ void homa_xmit_data(struct homa_rpc *rpc)
 		if (homa_tx_skb_send(rpc, xmit_offset, &end) != 0)
 			break;
 #ifndef __STRIP__ /* See strip.py */
+		if (homa->pace_max_backlog_cycles > 0 &&
+		    !homa_qdisc_active(homa))
+			homa_pace_update_idle(homa, end - xmit_offset);
 		if (homa_is_client(rpc->id)) {
 			INC_METRIC(client_request_bytes_done, end - xmit_offset);
 			INC_METRIC(client_requests_done,

@@ -92,6 +92,10 @@ int homa_init(struct homa *homa)
 	homa->dead_frags_limit = 100;
 #ifndef __STRIP__ /* See strip.py */
 	homa->verbose = 0;
+	spin_lock_init(&homa->pace_lock);
+	INIT_LIST_HEAD(&homa->pace_blocked);
+	init_waitqueue_head(&homa->pace_wq);
+	/* pace_max_backlog_ns left at 0 (disabled) */
 #endif /* See strip.py */
 	homa->max_gso_size = 1000;
 	homa->wmem_max = 100000000;

@@ -22,9 +22,9 @@ parser.add_argument('-B', '--benchmark', dest='config', default='homa',
                 'gen2', 'gen3', 'grant_policy', 'gro_busy_usecs',
                 'homa', 'homa_vs_tcp', 'load',
                 'max_gro', 'max_gso', 'max_incoming', 'mtu', 'nic_backlog',
-                'nic_queue', 'nodes', 'pacer', 'poll', 'ports', 'prios',
-                'receivers', 'repeat', 'tcp', 'tcp_buffers', 'tcp_nodes',
-                'tcp_qdisc', 'time', 'unsched_bytes', 'window'],
+                'nic_queue', 'nodes', 'pace_backlog', 'pacer', 'poll',
+                'ports', 'prios', 'receivers', 'repeat', 'tcp', 'tcp_buffers',
+                'tcp_nodes', 'tcp_qdisc', 'time', 'unsched_bytes', 'window'],
         help='Benchmark to run (default: homa)')
 
 options = parser.parse_args()
@@ -377,6 +377,19 @@ elif options.config == 'nic_queue':
         specs.append({'exp_name': 'nicq_%d' % (micros),
                 'label': 'nic pending %d us' % (micros),
                 'sysctl': ['.net.homa.max_nic_queue_usecs', micros]
+                })
+elif options.config == 'pace_backlog':
+    # Test vor.27 sender-side pacing: compare pacing disabled vs several
+    # backlog limits. Designed for single-queue NICs (e.g. r8152 USB) where
+    # large unscheduled bursts cause T5/T10 latency crossover with TCP.
+    specs.append({'exp_name': 'pace_off',
+            'label': 'pacing off',
+            'sysctl': ['.net.homa.pace_max_backlog_ns', 0]
+            })
+    for ns in [2000, 5000, 10000, 20000]:
+        specs.append({'exp_name': 'pace_%d' % ns,
+                'label': 'pace %d ns' % ns,
+                'sysctl': ['.net.homa.pace_max_backlog_ns', ns]
                 })
 elif options.config == 'nodes':
     # Vary the numbers of nodes in the experiment

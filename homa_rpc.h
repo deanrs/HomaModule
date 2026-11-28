@@ -500,6 +500,14 @@ struct homa_rpc {
 	 * list pointing to itself. Must hold homa->grant->lock when accessing.
 	 */
 	struct list_head grantable_links;
+
+	/**
+	 * @pace_links: Used to link this RPC into homa->pace_blocked while
+	 * sender pacing defers its transmission. When non-empty, the RPC
+	 * holds one extra reference (via homa_rpc_hold). Must hold
+	 * homa->pace_lock when accessing.
+	 */
+	struct list_head pace_links;
 #endif /* See strip.py */
 
 	/**

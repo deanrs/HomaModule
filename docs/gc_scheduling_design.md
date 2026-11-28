@@ -594,6 +594,45 @@ net.homa.gro_policy = 114
 net.homa.hijack_tcp = 0
 ```
 
-**Beads open (as of 2026-11-27):** vor.19 (final analysis), vor.20 (GSO).
+**Beads open (as of 2026-11-27):** vor.26 (igc hw-tc-offload).
 
-**Next action:** vor.19 — final analysis of all variants vs baseline, paper-quality write-up or kill.
+### vor.20 GSO findings — CLOSED 2026-11-27
+
+Parameter sweep over `max_gso_size` ∈ {50000, 100000, 200000} and `gso_force_software`
+∈ {0, 1}.  Config: `max_unsched_bytes=400000` forces 500 KB through the grant path.
+Raw data: `/tmp/vor20-{A,B,C,D}-t{8,11}.txt`.  Script: `bench-vor20.sh`.
+
+**T8 — 500 KB p50 latency (µs) by concurrency:**
+
+| config              | N=1  | N=2   | N=4   | N=8   |
+|---------------------|------|-------|-------|-------|
+| A gso=50000  hw     | 4430 |  6158 |  8852 | 15727 |
+| B gso=100000 hw     | 4376 |  5953 |  8626 | 15966 |
+| C gso=200000 hw     | 4377 |  5943 |  8621 | 16040 |
+| D gso=100000 sw     | 8740 | 15883 | 24815 | 52255 |
+
+**T11 — Isolated crossover Homa p50 (µs):**
+
+| config          | 300 KB | 400 KB | 500 KB |
+|-----------------|--------|--------|--------|
+| A gso=50000  hw |   3034 |   3774 |   4436 |
+| B gso=100000 hw |   3037 |   3659 |   4378 |
+| C gso=200000 hw |   3052 |   3659 |   4386 |
+
+**Finding 1 — max_gso_size is irrelevant (A≈B≈C, within noise).**
+The USB NIC transmission time dominates for 500 KB scheduled messages.  Batching
+50 KB vs 94 KB vs 188 KB per superpacket provides no measurable benefit.  The
+~500 µs gap vs TCP at N=1 (Homa 4376 µs vs TCP 3880 µs) is fundamental to the
+grant round-trip protocol, not to GSO.  `max_gso_size=100000` is correct; no change.
+
+**Finding 2 — gso_force_software=1 is catastrophic (D is 2× slower at N=1, 3.3× at N=8).**
+With software-forced segmentation, each of the ~345 segments for a 500 KB message
+traverses the qdisc separately, adding ~12 µs of extra stack overhead per segment
+(≈4 ms total at N=1).  The current default `gso_force_software=0` is essential:
+the kernel's GSO layer must hold segmentation until the last stack layer before the
+NIC ring.  This is the most important tuning parameter for Homa throughput.
+
+**Verdict:** No code changes needed.  GSO is correctly implemented and tuned.
+`max_gso_size=100000`, `gso_force_software=0` are optimal for this hardware.
+
+**Next action:** vor.26 — igc hw-tc-offload spatial separation on pve01.

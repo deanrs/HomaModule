@@ -332,6 +332,13 @@ struct ctl_table homa_ctl_table[] = {
 		.proc_handler	= homa_dointvec
 	},
 	{
+		.procname	= "pace_max_backlog_ns",
+		.data		= OFFSET(pace_max_backlog_ns),
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= homa_dointvec
+	},
+	{
 		.procname	= "poll_usecs",
 		.data		= OFFSET(poll_usecs),
 		.maxlen		= sizeof(int),
@@ -473,6 +480,14 @@ static struct task_struct *timer_kthread;
 
 /* Used to wakeup timer_kthread at regular intervals. */
 static struct hrtimer hrtimer;
+
+#ifndef __STRIP__ /* See strip.py */
+/* Thread that paces outgoing data when NIC TX queue exceeds backlog limit. */
+static struct task_struct *pacer_kthread;
+
+/* Used to wakeup pacer_kthread when the NIC queue has drained enough. */
+static struct hrtimer pace_hrtimer;
+#endif /* See strip.py */
 
 /**
  * homa_load() - invoked when this module is loaded into the Linux kernel
@@ -661,6 +676,15 @@ int __init homa_load(void)
 	}
 
 #ifndef __STRIP__ /* See strip.py */
+	pacer_kthread = kthread_run(homa_pacer_main, homa, "homa_pacer");
+	if (IS_ERR(pacer_kthread)) {
+		status = PTR_ERR(pacer_kthread);
+		pr_err("couldn't create Homa pacer thread: error %d\n",
+		       status);
+		pacer_kthread = NULL;
+		goto error;
+	}
+
 	homa_hijack_init();
 #endif /* See strip.py */
 #ifndef __UPSTREAM__ /* See strip.py */
@@ -673,6 +697,8 @@ error:
 	if (timer_kthread)
 		kthread_stop(timer_kthread);
 #ifndef __STRIP__ /* See strip.py */
+	if (pacer_kthread)
+		kthread_stop(pacer_kthread);
 	if (init_qdisc)
 		homa_qdisc_unregister();
 	if (init_offload)
@@ -722,6 +748,8 @@ void __exit homa_unload(void)
 	if (timer_kthread)
 		kthread_stop(timer_kthread);
 #ifndef __STRIP__ /* See strip.py */
+	if (pacer_kthread)
+		kthread_stop(pacer_kthread);
 	homa_qdisc_unregister();
 	if (homa_offload_end() != 0)
 		pr_err("Homa couldn't stop offloads\n");
@@ -1979,6 +2007,8 @@ int homa_dointvec(const struct ctl_table *table, int write,
 			homa->num_priorities = 1;
 		if (homa->num_priorities > HOMA_MAX_PRIORITIES)
 			homa->num_priorities = HOMA_MAX_PRIORITIES;
+		if (homa->pace_max_backlog_ns < 0)
+			homa->pace_max_backlog_ns = 0;
 		if (homa->poll_usecs < 0)
 			homa->poll_usecs = 0;
 		/* priority_map:        no constraints */
@@ -2197,6 +2227,129 @@ int homa_timer_main(void *transport)
 	hrtimer_cancel(&hrtimer);
 	return 0;
 }
+
+#ifndef __STRIP__ /* See strip.py */
+/**
+ * homa_pace_hrtimer_cb() - Invoked by the hrtimer mechanism to wake the
+ * pacer thread. Runs at IRQ level.
+ * @timer:   The timer that triggered; not used.
+ *
+ * Return:   Always HRTIMER_NORESTART.
+ */
+enum hrtimer_restart homa_pace_hrtimer_cb(struct hrtimer *timer)
+{
+	if (pacer_kthread)
+		wake_up_process(pacer_kthread);
+	return HRTIMER_NORESTART;
+}
+
+/**
+ * homa_pace_arm_timer() - Arm pace_hrtimer so that the pacer thread wakes
+ * up when the NIC TX backlog will fall to pace_max_backlog_cycles. If
+ * the backlog is already within budget, wake the pacer immediately.
+ * May be called from any context. Safe to call before pacer_kthread is
+ * started (no-op in that case).
+ * @homa:    Overall data about the Homa protocol implementation.
+ */
+void homa_pace_arm_timer(struct homa *homa)
+{
+	s64 delay_cycles;
+	u64 delay_ns;
+
+	if (!pacer_kthread)
+		return;
+	delay_cycles = (s64)atomic64_read(&homa->pace_link_idle_time) -
+		       (s64)homa_clock() - homa->pace_max_backlog_cycles;
+	if (delay_cycles <= 0) {
+		wake_up_process(pacer_kthread);
+		return;
+	}
+	delay_ns = (u64)delay_cycles * 1000000;
+	do_div(delay_ns, homa_clock_khz());
+	hrtimer_start(&pace_hrtimer, ns_to_ktime(delay_ns), HRTIMER_MODE_REL);
+}
+
+/**
+ * homa_pacer_main() - Top-level function for the pacer thread. This thread
+ * sends data for RPCs that were deferred because the NIC TX queue was
+ * too full.
+ * @transport:  Pointer to struct homa.
+ *
+ * Return:         Always 0.
+ */
+int homa_pacer_main(void *transport)
+{
+	struct homa *homa = (struct homa *)transport;
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 15, 0)
+	hrtimer_init(&pace_hrtimer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	pace_hrtimer.function = &homa_pace_hrtimer_cb;
+#else
+	hrtimer_setup(&pace_hrtimer, homa_pace_hrtimer_cb, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_REL);
+#endif
+
+	while (!kthread_should_stop()) {
+		struct homa_rpc *rpc;
+		bool need_rearm = false;
+		u64 now;
+
+		/* Drain pace_blocked while there is room in the NIC queue. */
+		while (1) {
+			spin_lock_bh(&homa->pace_lock);
+			if (list_empty(&homa->pace_blocked)) {
+				spin_unlock_bh(&homa->pace_lock);
+				break;
+			}
+			now = homa_clock();
+			if (homa->pace_max_backlog_cycles > 0 &&
+			    (s64)(atomic64_read(&homa->pace_link_idle_time) -
+				  now - homa->pace_max_backlog_cycles) > 0) {
+				/* Queue still full; will re-arm timer below. */
+				spin_unlock_bh(&homa->pace_lock);
+				need_rearm = true;
+				break;
+			}
+			rpc = list_first_entry(&homa->pace_blocked,
+					       struct homa_rpc, pace_links);
+			list_del_init(&rpc->pace_links);
+			spin_unlock_bh(&homa->pace_lock);
+
+			homa_rpc_lock(rpc);
+			if (rpc->state != RPC_DEAD)
+				homa_xmit_data(rpc);
+			homa_rpc_unlock(rpc);
+			homa_rpc_put(rpc);
+		}
+
+		/* Set sleep state BEFORE arming the timer (or re-checking for
+		 * new work) to avoid a lost-wakeup: if the timer fires or
+		 * homa_pace_defer adds work between here and schedule(),
+		 * wake_up_process() sets state back to TASK_RUNNING and
+		 * schedule() returns immediately without sleeping.
+		 */
+		set_current_state(TASK_UNINTERRUPTIBLE);
+		if (need_rearm) {
+			homa_pace_arm_timer(homa);
+		} else {
+			/* Re-check under the lock: if new work arrived in the
+			 * window between the inner loop exiting and here, don't
+			 * sleep (the wake_up_process in homa_pace_arm_timer
+			 * was a no-op since we were still TASK_RUNNING then).
+			 */
+			spin_lock_bh(&homa->pace_lock);
+			if (!list_empty(&homa->pace_blocked))
+				__set_current_state(TASK_RUNNING);
+			spin_unlock_bh(&homa->pace_lock);
+		}
+		if (!kthread_should_stop())
+			schedule();
+		__set_current_state(TASK_RUNNING);
+	}
+	hrtimer_cancel(&pace_hrtimer);
+	return 0;
+}
+#endif /* See strip.py */
 
 /**
  * homa_make_header_avl() - Invokes pskb_may_pull to make sure that all the

@@ -1421,5 +1421,25 @@ void homa_incoming_sysctl_changed(struct homa *homa)
 	homa->gro_busy_cycles = homa_usecs_to_cycles(homa->gro_busy_usecs);
 	homa->bpage_lease_cycles =
 			homa_usecs_to_cycles(homa->bpage_lease_usecs);
+
+	if (homa->pace_max_backlog_ns > 0 && homa->link_mbps > 0) {
+		u64 tmp;
+
+		homa->pace_max_backlog_cycles =
+				homa_ns_to_cycles(homa->pace_max_backlog_ns);
+		/* cycles_per_mibyte = 8 * clock_khz * (1<<20) / (1000 * link_mbps)
+		 * Derived from: time_per_mibyte = 8 * 2^20 bits / (link_mbps * 1e6 bps)
+		 *   => cycles = time * clock_hz = 8 * 2^20 * clock_khz / (link_mbps * 1000)
+		 * This matches homa_qdisc's formula with max_link_usage=100 (100% link).
+		 */
+		tmp = 8ULL * homa_clock_khz();
+		tmp <<= 20;
+		do_div(tmp, 1000ULL * homa->link_mbps);
+		homa->pace_cycles_per_mibyte = (int)tmp;
+	} else {
+		homa->pace_max_backlog_cycles = 0;
+		homa->pace_cycles_per_mibyte = 0;
+	}
+	homa_pace_arm_timer(homa);
 }
 #endif /* See strip.py */

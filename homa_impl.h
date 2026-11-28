@@ -487,6 +487,51 @@ struct homa {
 	 */
 	bool destroyed;
 
+#ifndef __STRIP__ /* See strip.py */
+	/**
+	 * @pace_link_idle_time: Atomic estimate of when the NIC TX queue
+	 * will be fully drained (in homa_clock() units). Updated by
+	 * homa_pace_update_idle() after each packet send.
+	 */
+	atomic64_t pace_link_idle_time;
+
+	/**
+	 * @pace_cycles_per_mibyte: Clock cycles needed to transmit one
+	 * mebibyte at link speed, computed from link_mbps on sysctl write.
+	 */
+	int pace_cycles_per_mibyte;
+
+	/**
+	 * @pace_max_backlog_ns: Maximum allowed NIC TX queue depth in
+	 * nanoseconds. Zero disables sender-side pacing. Set via sysctl.
+	 */
+	int pace_max_backlog_ns;
+
+	/**
+	 * @pace_max_backlog_cycles: Same as pace_max_backlog_ns but in
+	 * homa_clock() units; recomputed by homa_incoming_sysctl_changed.
+	 */
+	int pace_max_backlog_cycles;
+
+	/**
+	 * @pace_lock: Protects pace_blocked and pace_links fields in RPCs.
+	 * Lock ordering: RPC bucket lock may be held when acquiring this lock,
+	 * but not vice versa.
+	 */
+	spinlock_t pace_lock;
+
+	/**
+	 * @pace_blocked: RPCs waiting for the NIC TX queue to drain. Each
+	 * entry holds a reference on its RPC (via homa_rpc_hold).
+	 */
+	struct list_head pace_blocked;
+
+	/**
+	 * @pace_wq: Wait queue used to wake the pacer kthread.
+	 */
+	wait_queue_head_t pace_wq;
+#endif /* See strip.py */
+
 #ifndef __UPSTREAM__ /* See strip.py */
 	/**
 	 * @sysctl_action: This value is set by sysctl to invoke one of
@@ -731,6 +776,9 @@ int      homa_sysctl_softirq_cores(const struct ctl_table *table,
 				   loff_t *ppos);
 int      homa_unsched_priority(struct homa *homa, struct homa_peer *peer,
 			       int length);
+void     homa_xmit_start_msg(struct homa_rpc *rpc, int length);
+void     homa_pace_arm_timer(struct homa *homa);
+int      homa_pacer_main(void *transport);
 #else /* See strip.py */
 int      homa_message_in_init(struct homa_rpc *rpc, int length);
 #endif /* See strip.py */

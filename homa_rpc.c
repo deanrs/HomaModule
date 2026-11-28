@@ -61,6 +61,7 @@ struct homa_rpc *homa_rpc_alloc_client(struct homa_sock *hsk,
 	INIT_LIST_HEAD(&crpc->dead_links);
 #ifndef __STRIP__ /* See strip.py */
 	INIT_LIST_HEAD(&crpc->grantable_links);
+	INIT_LIST_HEAD(&crpc->pace_links);
 #endif /* See strip.py */
 	crpc->resend_timer_ticks = hsk->homa->timer_ticks;
 	crpc->magic = HOMA_RPC_MAGIC;
@@ -178,6 +179,7 @@ struct homa_rpc *homa_rpc_alloc_server(struct homa_sock *hsk,
 	INIT_LIST_HEAD(&srpc->dead_links);
 #ifndef __STRIP__ /* See strip.py */
 	INIT_LIST_HEAD(&srpc->grantable_links);
+	INIT_LIST_HEAD(&srpc->pace_links);
 #endif /* See strip.py */
 	srpc->resend_timer_ticks = hsk->homa->timer_ticks;
 	srpc->magic = HOMA_RPC_MAGIC;
@@ -329,6 +331,20 @@ void homa_rpc_end(struct homa_rpc *rpc)
 #endif /* See strip.py */
 
 	/* Unlink from all lists, so no-one will ever find this RPC again. */
+#ifndef __STRIP__ /* See strip.py */
+	{
+		struct homa *homa = rpc->hsk->homa;
+
+		spin_lock_bh(&homa->pace_lock);
+		if (!list_empty(&rpc->pace_links)) {
+			list_del_init(&rpc->pace_links);
+			spin_unlock_bh(&homa->pace_lock);
+			homa_rpc_put(rpc);
+		} else {
+			spin_unlock_bh(&homa->pace_lock);
+		}
+	}
+#endif /* See strip.py */
 	homa_sock_lock(rpc->hsk);
 	__hlist_del(&rpc->hash_links);
 	list_del_rcu(&rpc->active_links);
