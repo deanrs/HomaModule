@@ -397,6 +397,14 @@ struct homa_rpc {
 #define RPC_PRIVATE           2
 #define RPC_GRANTABLE         3
 #define RPC_GRANT_MANAGED     4
+#ifndef __STRIP__ /* See strip.py */
+	/*
+	 * RPC_GOT_START_MSG -     1 means we have already received a
+	 *                         START_MSG packet for this RPC; used to
+	 *                         detect START_MSG retransmissions.
+	 */
+#define RPC_GOT_START_MSG     5
+#endif /* See strip.py */
 
 	/**
 	 * @refs: Number of references to this RPC, including one for each
