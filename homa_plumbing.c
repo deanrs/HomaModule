@@ -1360,6 +1360,12 @@ int homa_sendmsg(struct sock *sk, struct msghdr *msg, size_t length)
 		result = homa_message_out_init(rpc, msg->msg_iter.count);
 		if (result)
 			goto error;
+#ifndef __STRIP__ /* See strip.py */
+		if (rpc->msgout.granted == 0) {
+			homa_xmit_start_msg(rpc, rpc->msgout.length);
+			rpc->msgout.sent_start_msg = true;
+		}
+#endif /* See strip.py */
 		result = homa_tx_copy_from_user(rpc, &msg->msg_iter, true);
 		if (result)
 			goto error;
@@ -1418,6 +1424,12 @@ int homa_sendmsg(struct sock *sk, struct msghdr *msg, size_t length)
 		result = homa_message_out_init(rpc, msg->msg_iter.count);
 		if (result)
 			goto error;
+#ifndef __STRIP__ /* See strip.py */
+		if (rpc->msgout.granted == 0) {
+			homa_xmit_start_msg(rpc, rpc->msgout.length);
+			rpc->msgout.sent_start_msg = true;
+		}
+#endif /* See strip.py */
 		result = homa_tx_copy_from_user(rpc, &msg->msg_iter, true);
 		if (result && rpc->state != RPC_DEAD) {
 			hsk->error_msg = "error copying response message data from user space";

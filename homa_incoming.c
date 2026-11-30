@@ -122,6 +122,19 @@ void homa_request_retrans(struct homa_rpc *rpc)
 	 * mechanism.
 	 */
 
+#ifndef __STRIP__ /* See strip.py */
+	/* Check for the special case where we are the client and the
+	 * START_MSG packet for the request message appears to have been
+	 * lost (e.g. we never got a grant); if so, then resend the START_MSG
+	 * packet.
+	 */
+	if (rpc->state == RPC_OUTGOING && homa_is_client(rpc->id) &&
+	    rpc->msgout.granted == 0) {
+		homa_xmit_start_msg(rpc, rpc->msgout.length);
+		return;
+	}
+#endif /* See strip.py */
+
 	if (rpc->msgin.length >= 0) {
 		/* Issue RESENDS for any gaps in incoming data.  Must
 		 * pre-allocate space for all of the packet headers so we
@@ -562,6 +575,31 @@ void homa_dispatch_pkts(struct sk_buff *skb)
 						rpc = NULL;
 						goto discard;
 					}
+#ifndef __STRIP__ /* See strip.py */
+				} else if (h->type == START_MSG) {
+					/* Fully-scheduled message: create the
+					 * server RPC using a synthetic data
+					 * header so that homa_rpc_alloc_server
+					 * initialises msgin correctly.
+					 * incoming = 0 because the client has
+					 * not sent any data yet; the grant
+					 * manager must grant from offset 0.
+					 */
+					struct homa_data_hdr fake_h;
+					struct homa_start_msg_hdr *sm_h =
+						(struct homa_start_msg_hdr *)h;
+
+					memset(&fake_h, 0, sizeof(fake_h));
+					fake_h.common    = sm_h->common;
+					fake_h.msg_length = sm_h->msg_length;
+					rpc = homa_rpc_alloc_server(hsk, &saddr,
+								    &fake_h);
+					if (IS_ERR(rpc)) {
+						INC_METRIC(server_cant_create_rpcs, 1);
+						rpc = NULL;
+						goto discard;
+					}
+#endif /* See strip.py */
 				} else {
 					rpc = homa_rpc_find_server(hsk, &saddr,
 								   id);
@@ -978,6 +1016,15 @@ void homa_resend_pkt(struct sk_buff *skb, struct homa_rpc *rpc,
 		/* The other side has not received any data for the
 		 * message. Retransmit everything we previously sent.
 		 */
+#ifndef __STRIP__ /* See strip.py */
+		if (rpc->msgout.granted == 0) {
+			/* Still waiting for the initial grant: resend START_MSG
+			 * in case the first one was lost.
+			 */
+			homa_xmit_start_msg(rpc, rpc->msgout.length);
+			goto done;
+		}
+#endif /* See strip.py */
 		end = tx_end;
 	} else if (length < 0) {
 		INC_METRIC(malformed_packets, 1);
@@ -1046,6 +1093,13 @@ void homa_rpc_unknown_pkt(struct sk_buff *skb, struct homa_rpc *rpc)
 				   rpc->id, tt_addr(rpc->route->peer->addr),
 				   rpc->dport, tx_end);
 #ifndef __STRIP__ /* See strip.py */
+			if (rpc->msgout.granted == 0) {
+				/* Fully-scheduled message: server never got the
+				 * START_MSG, so resend it instead of data.
+				 */
+				homa_xmit_start_msg(rpc, rpc->msgout.length);
+				goto done;
+			}
 			rpc->msgout.retrans_priority = homa_unsched_priority(
 				rpc->hsk->homa, rpc->route->peer,
 				rpc->msgout.length);

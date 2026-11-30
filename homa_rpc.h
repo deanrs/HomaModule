@@ -130,6 +130,16 @@ struct homa_message_out {
 	bool sent_unscheduled;
 
 	/**
+	 * @sent_start_msg: True if a START_MSG control packet has already
+	 * been sent for this outgoing message. Set in homa_xmit_data() the
+	 * first time it fires for a fully-scheduled message (granted == 0);
+	 * prevents re-sending START_MSG on subsequent homa_xmit_data calls
+	 * before the first grant arrives. Zeroed by memset in
+	 * homa_message_out_init() so no explicit init is needed.
+	 */
+	bool sent_start_msg;
+
+	/**
 	 * @priority: Priority level to use for transmitted packets.
 	 */
 	u8 priority;
