@@ -855,10 +855,13 @@ void homa_xmit_data(struct homa_rpc *rpc)
 		/* Pacing: if the NIC TX queue exceeds our max backlog, hand
 		 * off to the pacer thread rather than sending now. This
 		 * prevents r8152-class single-queue NICs from dropping large
-		 * unscheduled bursts.
+		 * unscheduled bursts. Small messages (≤ unsched_bytes) are
+		 * exempt — they must never wait behind multi-MB RPCs in the
+		 * pacer queue, as that would inflate small-message P99 latency.
 		 */
 		if (homa->pace_max_backlog_cycles > 0 &&
 		    !homa_qdisc_active(homa) &&
+		    rpc->msgout.length > homa->unsched_bytes &&
 		    (s64)(atomic64_read(&homa->pace_link_idle_time) -
 			  homa_clock() - homa->pace_max_backlog_cycles) > 0) {
 			homa_pace_defer(rpc);
