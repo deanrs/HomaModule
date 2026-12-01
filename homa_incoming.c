@@ -638,10 +638,6 @@ void homa_dispatch_pkts(struct sk_buff *skb)
 			homa_ack_pkt(skb, hsk, rpc);
 			break;
 #ifndef __STRIP__ /* See strip.py */
-		case START_MSG:
-			INC_METRIC(packets_received[START_MSG - DATA], 1);
-			homa_start_msg_pkt(skb, rpc);
-			break;
 		case REVOKE:
 			INC_METRIC(packets_received[REVOKE - DATA], 1);
 			homa_revoke_pkt(skb, rpc);
