@@ -1417,38 +1417,6 @@ TEST_F(homa_outgoing, homa_xmit_start_msg)
 		     unit_log_get());
 	homa_rpc_unlock(crpc);
 }
-
-TEST_F(homa_outgoing, homa_xmit_data__sends_start_msg_for_scheduled_message)
-{
-	/* A fully-scheduled message (homa_effective_unsched returns 0 so
-	 * granted starts at 0) must trigger START_MSG on the first call
-	 * to homa_xmit_data, and must NOT send START_MSG again on the
-	 * second call.
-	 */
-	struct homa_rpc *crpc = unit_client_rpc(&self->hsk,
-			UNIT_OUTGOING, self->client_ip, self->server_ip,
-			self->server_port, self->client_id, 20000, 1000);
-
-	ASSERT_NE(NULL, crpc);
-	EXPECT_EQ(0, crpc->msgout.granted);
-	mock_xmit_log_verbose = 1;
-	unit_log_clear();
-
-	/* First call: START_MSG emitted, no data. */
-	homa_rpc_lock(crpc);
-	homa_xmit_data(crpc);
-	homa_rpc_unlock(crpc);
-	EXPECT_STREQ("xmit START_MSG from 0.0.0.0:40000, dport 99, "
-		     "id 1234, msg_length 20000", unit_log_get());
-	EXPECT_TRUE(crpc->msgout.sent_start_msg);
-
-	/* Second call: no additional START_MSG, still no data. */
-	unit_log_clear();
-	homa_rpc_lock(crpc);
-	homa_xmit_data(crpc);
-	homa_rpc_unlock(crpc);
-	EXPECT_STREQ("", unit_log_get());
-}
 #endif /* See strip.py */
 
 TEST_F(homa_outgoing, homa_xmit_data__basics)

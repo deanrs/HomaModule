@@ -847,16 +847,6 @@ void homa_xmit_data(struct homa_rpc *rpc)
 		xmit_offset = rpc->msgout.next_xmit_offset;
 #ifndef __STRIP__ /* See strip.py */
 		if (xmit_offset >= rpc->msgout.granted) {
-			/* For fully-scheduled messages (granted == 0), emit
-			 * START_MSG once to tell the receiver to start granting.
-			 * Without this the receiver never knows a message is
-			 * waiting and no grants are ever sent.
-			 */
-			if (rpc->msgout.granted == 0 &&
-			    !rpc->msgout.sent_start_msg) {
-				rpc->msgout.sent_start_msg = true;
-				homa_xmit_start_msg(rpc, rpc->msgout.length);
-			}
 			tt_record3("homa_xmit_data stopping at offset %d for id %u: granted is %d",
 				   xmit_offset, rpc->id, rpc->msgout.granted);
 			break;
