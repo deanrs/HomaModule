@@ -1828,8 +1828,7 @@ TEST_F(homa_incoming, homa_grant_pkt__basics)
 	homa_dispatch_pkts(mock_skb_alloc(self->client_ip, self->server_ip,
 					  &h.common, 0, 0));
 	EXPECT_EQ(5000, srpc->msgout.granted);
-	EXPECT_STREQ("xmit DATA 1400@0; "
-		     "xmit DATA 1400@1400; "
+	EXPECT_STREQ("xmit DATA 1400@1400; "
 		     "xmit DATA 1400@2800; "
 		     "xmit DATA 1400@4200", unit_log_get());
 	EXPECT_EQ(0, srpc->silent_ticks);

@@ -731,7 +731,6 @@ void     homa_resend_pkt(struct sk_buff *skb, struct homa_rpc *rpc,
 			 struct homa_sock *hsk);
 #ifndef __STRIP__ /* See strip.py */
 void     homa_revoke_pkt(struct sk_buff *skb, struct homa_rpc *rpc);
-void     homa_start_msg_pkt(struct sk_buff *skb, struct homa_rpc *rpc);
 #endif /* See strip.py */
 void     homa_rpc_handoff(struct homa_rpc *rpc);
 int      homa_rpc_tx_end(struct homa_rpc *rpc);
