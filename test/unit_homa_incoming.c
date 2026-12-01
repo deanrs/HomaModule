@@ -2620,7 +2620,6 @@ TEST_F(homa_incoming, homa_revoke_pkt__wrong_state)
 	EXPECT_EQ(12000, srpc->msgout.granted);
 	srpc->state = RPC_OUTGOING;
 }
-#endif
 
 TEST_F(homa_incoming, homa_rpc_abort__basics)
 {
