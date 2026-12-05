@@ -1,4 +1,5 @@
 #!/usr/bin/python3
+from __future__ import annotations
 
 # Copyright (c) 2020-2023 Homa Developers
 # SPDX-License-Identifier: BSD-2-Clause OR GPL-2.0+

@@ -3658,8 +3658,12 @@ void exec_string(const char *cmd)
 void error_handler(int signal, siginfo_t* info, void* ucontext)
 {
 	ucontext_t* uc = static_cast<ucontext_t*>(ucontext);
+#ifdef __aarch64__
+	void* caller_address = reinterpret_cast<void*>(uc->uc_mcontext.pc);
+#else
 	void* caller_address = reinterpret_cast<void*>(
 			uc->uc_mcontext.gregs[REG_RIP]);
+#endif
 
 	log(NORMAL, "ERROR: Signal %d (%s) at address %p from %p\n",
 			signal, strsignal(signal), info->si_addr,
