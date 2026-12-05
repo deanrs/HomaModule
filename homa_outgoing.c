@@ -637,28 +637,6 @@ void homa_xmit_unknown(struct sk_buff *skb, struct homa_sock *hsk)
 
 #ifndef __STRIP__ /* See strip.py */
 /**
- * homa_xmit_start_msg() - Emit a START_MSG packet for a scheduled outgoing
- * message (this will trigger grant generation on the receiver).
- * @rpc:      RPC for which to emit the packet. homa_message_out_init
- *            must have been invoked.
- * @length:   Number of bytes in outgoing message.
- */
-void homa_xmit_start_msg(struct homa_rpc *rpc, int length)
-	__must_hold(rpc->bucket->lock)
-{
-	struct homa_start_msg_hdr h;
-
-	memset(&h, 0, sizeof(h));
-	h.msg_length = htonl(length);
-	tt_record4("Sending START_MSG to 0x%x:%d for id %llu, length %d",
-		   tt_addr(rpc->route->peer->addr), rpc->hsk->port, rpc->id,
-		   rpc->msgout.length);
-	homa_xmit_control(START_MSG, &h, sizeof(h), rpc);
-}
-#endif /* See strip.py */
-
-#ifndef __STRIP__ /* See strip.py */
-/**
  * homa_pace_update_idle() - Update homa->pace_link_idle_time to account
  * for bytes that were just sent. Uses a CAS loop to handle concurrent
  * updates from multiple cores.

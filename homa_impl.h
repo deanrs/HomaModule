@@ -208,19 +208,6 @@ struct homa {
 	 */
 	int unsched_bytes;
 
-	/**
-	 * @max_unsched_bytes: Upper bound for adaptive unscheduled-byte
-	 * scaling. When the network is lightly loaded (few incoming grants
-	 * outstanding) the effective unscheduled window grows from
-	 * @unsched_bytes toward this value, eliminating grant round-trips
-	 * for medium/large messages that would otherwise stall the sender.
-	 * Under load the window shrinks back to @unsched_bytes, restoring
-	 * incast protection. Set to 0 or <= @unsched_bytes to disable
-	 * the adaptive behaviour and use a fixed window. Set externally
-	 * via sysctl.
-	 */
-	int max_unsched_bytes;
-
 #endif /* See strip.py */
 
 	/**
@@ -776,7 +763,6 @@ int      homa_sysctl_softirq_cores(const struct ctl_table *table,
 				   loff_t *ppos);
 int      homa_unsched_priority(struct homa *homa, struct homa_peer *peer,
 			       int length);
-void     homa_xmit_start_msg(struct homa_rpc *rpc, int length);
 void     homa_pace_arm_timer(struct homa *homa);
 int      homa_pacer_main(void *transport);
 #else /* See strip.py */

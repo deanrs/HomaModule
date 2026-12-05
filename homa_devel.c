@@ -279,14 +279,6 @@ char *homa_print_packet(struct sk_buff *skb, char *buffer, int buf_len)
 		break;
 	}
 #ifndef __STRIP__ /* See strip.py */
-	case START_MSG: {
-		struct homa_start_msg_hdr *h;
-
-		h = (struct homa_start_msg_hdr *)header;
-		used = homa_snprintf(buffer, buf_len, used, ", msg_length %d",
-				     ntohl(h->msg_length));
-		break;
-	}
 	case REVOKE: {
 		struct homa_revoke_hdr *h = (struct homa_revoke_hdr *)header;
 
@@ -394,14 +386,6 @@ char *homa_print_packet_short(struct sk_buff *skb, char *buffer, int buf_len)
 		snprintf(buffer, buf_len, "ACK");
 		break;
 #ifndef __STRIP__ /* See strip.py */
-	case START_MSG: {
-		struct homa_start_msg_hdr *h;
-
-		h = (struct homa_start_msg_hdr *)header;
-		snprintf(buffer, buf_len, "START_MSG %d",
-			 ntohl(h->msg_length));
-		break;
-	}
 	case REVOKE: {
 		struct homa_revoke_hdr *h = (struct homa_revoke_hdr *)header;
 

@@ -409,13 +409,6 @@ struct ctl_table homa_ctl_table[] = {
 		.proc_handler	= homa_dointvec
 	},
 	{
-		.procname	= "max_unsched_bytes",
-		.data		= OFFSET(max_unsched_bytes),
-		.maxlen		= sizeof(int),
-		.mode		= 0644,
-		.proc_handler	= homa_dointvec
-	},
-	{
 		.procname	= "unsched_cutoffs",
 		.data		= OFFSET(unsched_cutoffs),
 		.maxlen		= HOMA_MAX_PRIORITIES * sizeof(int),
@@ -451,7 +444,7 @@ static const u16 header_lengths[] = {
 	sizeof(struct homa_freeze_hdr),
 	sizeof(struct homa_need_ack_hdr),
 	sizeof(struct homa_ack_hdr),
-	sizeof(struct homa_start_msg_hdr),
+	0,
 	sizeof(struct homa_revoke_hdr)
 };
 #else /* See strip.py */
@@ -2022,8 +2015,6 @@ int homa_dointvec(const struct ctl_table *table, int write,
 			homa->tx_page_pool_min_kb = 0;
 		if (homa->unsched_bytes < 0)
 			homa->unsched_bytes = 0;
-		if (homa->max_unsched_bytes < 0)
-			homa->max_unsched_bytes = 0;
 		/* unsched_cutoffs:     no constraints */
 		if (homa->wmem_max < 1000)
 			homa->wmem_max = 1000;

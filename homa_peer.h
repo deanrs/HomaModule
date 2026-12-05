@@ -187,26 +187,6 @@ struct homa_peer {
 	int active_rpcs;
 
 	/**
-	 * @unsched_outstanding: Total bytes that this machine has sent to
-	 * this peer without grants (i.e. unscheduled bytes that are
-	 * potentially still in-flight or being processed by the peer).
-	 * Used by homa_effective_unsched() to prevent per-peer incast when
-	 * max_unsched_bytes is set higher than the BDP. Manipulated with
-	 * atomic ops; no lock needed.
-	 */
-	atomic_t unsched_outstanding;
-
-	/**
-	 * @unsched_flow_count: Number of outgoing messages currently in-flight
-	 * to this peer that chose the fully-unscheduled path. Used by
-	 * homa_effective_unsched() to divide max_unsched_bytes evenly across
-	 * concurrent flows, so the per-flow budget shrinks automatically as
-	 * more flows compete — without requiring any sysctl change.
-	 * Manipulated with atomic ops; no lock needed.
-	 */
-	atomic_t unsched_flow_count;
-
-	/**
 	 * @grantable_rpcs: Contains homa_rpcs (both requests and responses)
 	 * involving this peer that are not in homa->active_rpcs but
 	 * whose msgins eventually need more grants. The list is sorted in

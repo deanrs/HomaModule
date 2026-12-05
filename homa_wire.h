@@ -480,24 +480,6 @@ struct homa_ack_hdr {
 
 #ifndef __STRIP__ /* See strip.py */
 /**
- * struct homa_start_msg_hdr - Wire format for START_MSG packets.
- *
- * A START_MSG packet is sent to begin the transmission of a scheduled
- * message, so that the receiver knows that the message exists and can begin
- * sending GRANTs for the message. The client will not sent any DATA packets
- * for the message until it receives GRANTs. START_MSG packets are not used for
- * unscheduled messages: the sender sends DATA packets without waiting for
- * GRANTs.
- */
-struct homa_start_msg_hdr {
-	/** @common: Fields common to all packet types. */
-	struct homa_common_hdr common;
-
-	/** @msg_length: Number of bytes in the message. */
-	__be32 msg_length;
-} __packed;
-
-/**
  * struct homa_revoke_hdr - Wire format for REVOKE packets.
  *
  * A REVOKE is sent by the receiver to roll back a previously issued grant.
