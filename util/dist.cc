@@ -61,9 +61,17 @@ dist_point_gen::dist_point_gen(const char* dist, size_t max_length,
 		points = w5;
 	} else if (strcmp(dist, "starve") == 0) {
 		points = starve;
+	} else if (strcmp(dist, "mix_a") == 0) {
+		points = mix_a;
+	} else if (strcmp(dist, "mix_b") == 0) {
+		points = mix_b;
+	} else if (strcmp(dist, "mix_c") == 0) {
+		points = mix_c;
+	} else if (strcmp(dist, "mix_e") == 0) {
+		points = mix_e;
 	} else {
-		fprintf(stderr, "Invalid workload %s; must be w1, "
-				"w2, w3, w4, w5, starve, or a number\n", dist);
+		fprintf(stderr, "Invalid workload %s; must be w1, w2, w3, w4, w5, "
+				"starve, mix_a, mix_b, mix_c, mix_e, or a number\n", dist);
 		abort();
 	}
 
@@ -2413,4 +2421,54 @@ dist_point_gen::weight dist_point_gen::starve[] = {
 	{800000,   100},
 	{900000,   100},
 	{1000000,  50},
+};
+
+/*
+ * Mix A: Kafka / cache proxy workload.
+ * Small unscheduled messages (all < 40 KB): 50% 1 KB, 30% 4 KB, 20% 10 KB.
+ */
+dist_point_gen::weight dist_point_gen::mix_a[] = {
+	{1000,  50},
+	{4000,  30},
+	{10000, 20},
+	{0, 0},
+};
+
+/*
+ * Mix B: General datacenter workload.
+ * 40% 4 KB, 30% 32 KB, 20% 128 KB, 10% 512 KB.
+ */
+dist_point_gen::weight dist_point_gen::mix_b[] = {
+	{4096,   40},
+	{32768,  30},
+	{131072, 20},
+	{524288, 10},
+	{0, 0},
+};
+
+/*
+ * Mix C: Corrected SOSP 2023 Google datacenter RPC profile.
+ * Seemakhupt et al., 700B RPCs/day across Search/Gmail/Maps/YouTube:
+ * 56% ≤ 32B, 93% ≤ 512B, P90 ~11.8KB, P99 request 196KB.
+ * Distribution: 70% 64B + 20% 512B + 7% 10KB + 3% 200KB.
+ */
+dist_point_gen::weight dist_point_gen::mix_c[] = {
+	{64,     70},
+	{512,    20},
+	{10240,   7},
+	{204800,  3},
+	{0, 0},
+};
+
+/*
+ * Mix E: AI/ML collective communication workload.
+ * 100% large messages spanning 2–7 MB (uniform across four sizes).
+ * Upper bound kept below HOMA_MAX_MESSAGE_LENGTH (8 000 000 B).
+ */
+dist_point_gen::weight dist_point_gen::mix_e[] = {
+	{2000000, 1},
+	{3000000, 1},
+	{5000000, 1},
+	{7000000, 1},
+	{0, 0},
 };

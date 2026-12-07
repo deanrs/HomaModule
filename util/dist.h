@@ -80,5 +80,6 @@ class dist_point_gen {
 	};
 
 	static struct weight w1[], w2[], w3[], w4[], w5[], starve[];
+	static struct weight mix_a[], mix_b[], mix_c[], mix_e[];
 };
 #endif /* _DIST_H */
