@@ -63,7 +63,19 @@ load_module() {
     fi
 
     log "Module loaded: $(basename $mod) pace=${pace}ns"
-    sleep 1
+    sleep 0.5
+    lsmod | grep -q '^homa' || die "insmod failed on localhost: homa not in lsmod"
+    ssh -o StrictHostKeyChecking=no "$NODE1_IP" "lsmod | grep -q '^homa'" || \
+        die "insmod failed on $NODE1_IP: homa not in lsmod"
+}
+
+wait_server_ready() {
+    local i
+    for i in $(seq 1 15); do
+        ssh -o StrictHostKeyChecking=no "$NODE1_IP" "pgrep -x cp_node" > /dev/null 2>&1 && return 0
+        sleep 1
+    done
+    die "Server cp_node failed to start on $NODE1_IP within 15s"
 }
 
 tune_homa() {
@@ -99,6 +111,18 @@ run_exp() {
     local cmax="${5:-$CLIENT_MAX}"
 
     local outfile="$RESULTS_DIR/${label}.txt"
+
+    # Checkpoint: skip if output already exists and is complete
+    if [[ -f "$outfile" ]]; then
+        local existing_lines
+        existing_lines=$(wc -l < "$outfile" 2>/dev/null || echo 0)
+        if [[ $existing_lines -ge $MIN_LINES ]]; then
+            log "SKIP  $label (already done: $existing_lines lines)"
+            return 0
+        fi
+        log "REDO  $label (incomplete: $existing_lines lines)"
+    fi
+
     log "START $label proto=$proto workload=$size duration=${duration}s client_max=$cmax"
 
     local bpages
@@ -120,16 +144,16 @@ run_exp() {
         ssh -o StrictHostKeyChecking=no "$NODE1_IP" \
           "nohup sudo $CP_NODE server --protocol homa --ports $SERVER_PORTS --buf-bpages 2000 > /tmp/server.log 2>&1 &"
     fi
-    sleep 1
+    wait_server_ready
 
     if [[ "$proto" == "tcp" ]]; then
-        sudo timeout $((duration + 5)) "$CP_NODE" client \
+        sudo timeout $((duration + 30)) "$CP_NODE" client \
             --protocol tcp --workload "$size" \
             --server-nodes 1 --servers 1 --ports $PORTS \
             --client-max "$cmax" --server-ports $SERVER_PORTS \
             --gbps 100 > "$outfile" 2>&1 &
     else
-        sudo timeout $((duration + 5)) "$CP_NODE" client \
+        sudo timeout $((duration + 30)) "$CP_NODE" client \
             --protocol homa --workload "$size" \
             --server-nodes 1 --servers 1 --ports $PORTS \
             --client-max "$cmax" --server-ports $SERVER_PORTS \
@@ -161,6 +185,15 @@ run_mix_d() {
     local outfile_bg="$RESULTS_DIR/${label}_bg.txt"
     local outfile_burst="$RESULTS_DIR/${label}_burst.txt"
 
+    # Checkpoint: skip if both outputs already exist and are complete
+    local bg_lines burst_lines
+    bg_lines=$(wc -l < "$outfile_bg" 2>/dev/null || echo 0)
+    burst_lines=$(wc -l < "$outfile_burst" 2>/dev/null || echo 0)
+    if [[ $bg_lines -ge $MIN_LINES && $burst_lines -ge $MIN_LINES ]]; then
+        log "SKIP  $label (already done: bg=$bg_lines burst=$burst_lines lines)"
+        return 0
+    fi
+
     log "START $label (mix_d: 2 streams) proto=$proto duration=${duration}s"
 
     cleanup_cp_node
@@ -168,13 +201,13 @@ run_mix_d() {
     if [[ "$proto" == "tcp" ]]; then
         ssh -o StrictHostKeyChecking=no "$NODE1_IP" \
           "nohup sudo $CP_NODE server --protocol tcp --ports $SERVER_PORTS > /tmp/server.log 2>&1 &"
-        sleep 1
-        sudo timeout $((duration + 5)) "$CP_NODE" client \
+        wait_server_ready
+        sudo timeout $((duration + 30)) "$CP_NODE" client \
             --protocol tcp --workload mix_a --server-nodes 1 --servers 1 \
             --ports $PORTS --client-max $CLIENT_MAX --server-ports $SERVER_PORTS \
             --gbps 15 > "$outfile_bg" 2>&1 &
         local bg_pid=$!
-        sudo timeout $((duration + 5)) "$CP_NODE" client \
+        sudo timeout $((duration + 30)) "$CP_NODE" client \
             --protocol tcp --workload 4000000 --server-nodes 1 --servers 1 \
             --ports $PORTS --client-max 5 --server-ports $SERVER_PORTS \
             --gbps 1 > "$outfile_burst" 2>&1 &
@@ -182,13 +215,13 @@ run_mix_d() {
     else
         ssh -o StrictHostKeyChecking=no "$NODE1_IP" \
           "nohup sudo $CP_NODE server --protocol homa --ports $SERVER_PORTS --buf-bpages 2000 > /tmp/server.log 2>&1 &"
-        sleep 1
-        sudo timeout $((duration + 5)) "$CP_NODE" client \
+        wait_server_ready
+        sudo timeout $((duration + 30)) "$CP_NODE" client \
             --protocol homa --workload mix_a --server-nodes 1 --servers 1 \
             --ports $PORTS --client-max $CLIENT_MAX --server-ports $SERVER_PORTS \
             --buf-bpages $((200 * PORTS + 100)) --gbps 15 > "$outfile_bg" 2>&1 &
         local bg_pid=$!
-        sudo timeout $((duration + 5)) "$CP_NODE" client \
+        sudo timeout $((duration + 30)) "$CP_NODE" client \
             --protocol homa --workload 4000000 --server-nodes 1 --servers 1 \
             --ports $PORTS --client-max 5 --server-ports $SERVER_PORTS \
             --buf-bpages 500 --gbps 1 > "$outfile_burst" 2>&1 &
@@ -227,10 +260,11 @@ log "=== Phase 0a: Git state verification ==="
 FORK_STATUS=$(git -C "$HOME/HomaModule" status --porcelain 2>/dev/null || echo "GIT_ERROR")
 [[ "$FORK_STATUS" == "GIT_ERROR" ]] && die "Cannot read git status of HomaModule"
 if [[ -n "$FORK_STATUS" ]]; then
-    die "HomaModule fork has uncommitted changes — the binary may not match version control.
+    die "HomaModule fork has uncommitted changes — Phase 0b will reset to origin/main
+and these changes would be lost.
 Dirty files:
 $FORK_STATUS
-Commit changes on the Mac and re-pull before running."
+Commit or stash on the Mac before running."
 fi
 
 FORK_COMMIT=$(git -C "$HOME/HomaModule" rev-parse HEAD)
@@ -258,13 +292,110 @@ aws s3 cp "$RESULTS_DIR/provenance.txt" \
 log "Provenance recorded."
 
 # ============================================================
-# Phase 0b: Smoke tests — 10s per protocol with 4KB fixed workload.
+# Phase 0b: Fresh build from GitHub (both nodes)
+# Always clones/resets from GitHub and builds from source — never trusts
+# pre-built binaries.
+#   node0: reset fork to origin/main + re-clone OG + apply patches + build
+#          both .ko files + build cp_node
+#   node1: reset fork to origin/main + build cp_node only
+#          (OG .ko is not needed: load_module scp's it from node0)
+# Both nodes build in parallel; failures abort with the build log path.
+# ============================================================
+
+log ""
+log "=== Phase 0b: Fresh build from GitHub (both nodes) ==="
+
+# --- node0: fork ---
+log "node0: resetting fork to origin/main..."
+git -C "$HOME/HomaModule" fetch --depth=1 origin main \
+    || die "node0: git fetch failed for fork"
+git -C "$HOME/HomaModule" reset --hard origin/main \
+    || die "node0: git reset failed for fork"
+log "node0: fork at $(git -C "$HOME/HomaModule" rev-parse --short HEAD)"
+
+# --- node0: OG (re-clone fresh, then apply ABI patches) ---
+log "node0: cloning OG Homa fresh from PlatformLab..."
+rm -rf "$HOME/HomaModule-og"
+git clone --depth=1 https://github.com/PlatformLab/HomaModule.git "$HOME/HomaModule-og" \
+    || die "node0: git clone failed for OG Homa"
+
+# Patch 1: raise message length cap to match fork (1 MB -> 8 MB)
+sed -i 's/#define HOMA_MAX_MESSAGE_LENGTH 1000000/#define HOMA_MAX_MESSAGE_LENGTH 8000000/' \
+    "$HOME/HomaModule-og/homa.h"
+grep -q '8000000' "$HOME/HomaModule-og/homa.h" \
+    || die "node0: OG patch failed — HOMA_MAX_MESSAGE_LENGTH not 8000000 in homa.h"
+
+# Patch 2: update ABI size assert to match enlarged homa_rcvmsg_control (88 -> 520)
+sed -i 's/!= 88)/!= 520)/' "$HOME/HomaModule-og/homa_plumbing.c"
+grep -q '!= 520' "$HOME/HomaModule-og/homa_plumbing.c" \
+    || die "node0: OG patch failed — BUILD_BUG_ON still not != 520 in homa_plumbing.c"
+log "node0: OG patches applied"
+
+# --- node1: fork (SSH) ---
+log "node1: resetting fork to origin/main..."
+ssh -o StrictHostKeyChecking=no "$NODE1_IP" "
+    git -C \$HOME/HomaModule fetch --depth=1 origin main &&
+    git -C \$HOME/HomaModule reset --hard origin/main
+" || die "node1: fork reset failed"
+log "node1: fork at $(ssh -o StrictHostKeyChecking=no "$NODE1_IP" \
+    'git -C $HOME/HomaModule rev-parse --short HEAD' 2>/dev/null || echo unknown)"
+
+# --- Build both nodes in parallel ---
+log "Building on both nodes in parallel (allow ~3-5 min)..."
+BUILD_LOG_NODE0="$RESULTS_DIR/build_node0.log"
+
+{
+    make -j$(nproc) -C "$HOME/HomaModule"     >> "$BUILD_LOG_NODE0" 2>&1
+    make -j$(nproc) -C "$HOME/HomaModule-og" >> "$BUILD_LOG_NODE0" 2>&1
+    make -C "$HOME/HomaModule/util" cp_node   >> "$BUILD_LOG_NODE0" 2>&1
+} &
+NODE0_BUILD_PID=$!
+
+ssh -o StrictHostKeyChecking=no "$NODE1_IP" \
+    "make -j\$(nproc) -C \$HOME/HomaModule     >  /tmp/build_node1.log 2>&1 &&
+     make -C \$HOME/HomaModule/util cp_node    >> /tmp/build_node1.log 2>&1" &
+NODE1_BUILD_PID=$!
+
+wait $NODE0_BUILD_PID || die "node0 build failed — see $BUILD_LOG_NODE0"
+log "node0: build complete"
+
+BUILD_LOG_NODE1="$RESULTS_DIR/build_node1.log"
+wait $NODE1_BUILD_PID \
+    || { scp -o StrictHostKeyChecking=no \
+             "$NODE1_IP:/tmp/build_node1.log" "$BUILD_LOG_NODE1" 2>/dev/null; \
+         die "node1 build failed — see $BUILD_LOG_NODE1"; }
+scp -o StrictHostKeyChecking=no "$NODE1_IP:/tmp/build_node1.log" \
+    "$BUILD_LOG_NODE1" 2>/dev/null || true
+log "node1: build complete"
+
+# --- Verify binaries exist ---
+[[ -f "$FORK_MODULE" ]] || die "fork .ko missing after build: $FORK_MODULE"
+[[ -f "$OG_MODULE"   ]] || die "OG .ko missing after build: $OG_MODULE"
+[[ -f "$CP_NODE"     ]] || die "cp_node missing after build: $CP_NODE"
+log "Binaries verified: fork.ko  og.ko  cp_node"
+
+# --- Update provenance with post-build commit hashes ---
+FORK_COMMIT=$(git -C "$HOME/HomaModule" rev-parse HEAD)
+OG_COMMIT=$(git -C "$HOME/HomaModule-og" rev-parse HEAD 2>/dev/null || echo "unknown")
+log "Fork commit (built): $FORK_COMMIT"
+log "OG commit   (built): $OG_COMMIT  (patches: homa.h 8MB, BUILD_BUG_ON 520)"
+cat >> "$RESULTS_DIR/provenance.txt" <<PROV2
+fork_commit_built=$FORK_COMMIT
+og_commit_built=$OG_COMMIT
+PROV2
+aws s3 cp "$RESULTS_DIR/provenance.txt" \
+    "s3://${S3_BUCKET}/$(basename $RESULTS_DIR)/provenance.txt" \
+    >> "$LOG" 2>&1 || log "WARN: provenance S3 re-upload failed"
+log "Phase 0b complete."
+
+# ============================================================
+# Phase 0c: Smoke tests — 10s per protocol with 4KB fixed workload.
 # Verifies module loading, node connectivity, and cp_node workload parsing
 # before committing to 300-second runs.
 # ============================================================
 
 log ""
-log "=== Phase 0b: Smoke tests (10s × 3 protocols, 4KB workload) ==="
+log "=== Phase 0c: Smoke tests (10s × 3 protocols, 4KB workload) ==="
 SMOKE_DUR=10
 
 # TCP smoke
@@ -339,7 +470,7 @@ SMOKE_LINES=$(wc -l < /tmp/smoke_fork.txt 2>/dev/null || echo 0)
 $(cat /tmp/smoke_fork.txt)"
 log "Smoke Fork Homa: OK ($SMOKE_LINES lines)"
 
-log "=== All smoke tests passed — proceeding to Phase 4 ==="
+log "=== Phase 0c complete: all smoke tests passed — proceeding to Phase 4 ==="
 
 # ============================================================
 # Phase 4: Realistic mixed workloads
