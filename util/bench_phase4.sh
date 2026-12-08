@@ -28,7 +28,7 @@ S3_BUCKET="homa-bench-results-156402562429"
 PORTS=5
 CLIENT_MAX=100
 SERVER_PORTS=5
-MIN_LINES=50    # minimum output lines for a valid run; abort if below this
+MIN_LINES=30    # minimum output lines for a valid run; ~4 lines/sec × 10s smoke = ~38
 
 mkdir -p "$RESULTS_DIR"
 LOG="$RESULTS_DIR/bench.log"
@@ -83,9 +83,9 @@ tune_homa() {
     for host in localhost "$NODE1_IP"; do
         [[ "$host" == "localhost" ]] && PREFIX="sudo" || PREFIX="ssh -o StrictHostKeyChecking=no $host sudo"
         $PREFIX sysctl -w net.homa.link_mbps="$link_mbps"  2>/dev/null || true
-        $PREFIX sysctl -w net.homa.unsched_bytes=100000     2>/dev/null || true
-        $PREFIX sysctl -w net.homa.max_incoming=400000      2>/dev/null || true
-        $PREFIX sysctl -w net.homa.max_overcommit=8         2>/dev/null || true
+        $PREFIX sysctl -w net.homa.unsched_bytes=150000     2>/dev/null || true
+        $PREFIX sysctl -w net.homa.max_incoming=2000000     2>/dev/null || true
+        $PREFIX sysctl -w net.homa.max_overcommit=12        2>/dev/null || true
         $PREFIX sysctl -w net.homa.gro_policy=114           2>/dev/null || true
     done
     log "Homa tuned: link_mbps=$link_mbps"
@@ -494,10 +494,15 @@ for proto_label in "tcp:tcp:none" "homa_og:homa:og" "homa_fork:homa:fork"; do
         tune_homa 50000
     fi
 
-    for workload in mix_a mix_b mix_c mix_e; do
-        label="p4_${proto}_${workload}"
-        run_exp "$label" "$homa_proto" "$workload" "$P4_DUR"
-    done
+    # Per-mix client_max: scale down for large-message mixes so the grant
+    # window isn't split across too many concurrent RPCs.
+    # mix_a/c: all unscheduled (<=10KB), 100 concurrent fine
+    # mix_b:   avg ~96KB, grants kick in for 60% of msgs — 50 concurrent
+    # mix_e:   avg ~5MB, all scheduled — 20 concurrent
+    run_exp "p4_${proto}_mix_a" "$homa_proto" "mix_a" "$P4_DUR" 100
+    run_exp "p4_${proto}_mix_b" "$homa_proto" "mix_b" "$P4_DUR" 50
+    run_exp "p4_${proto}_mix_c" "$homa_proto" "mix_c" "$P4_DUR" 100
+    run_exp "p4_${proto}_mix_e" "$homa_proto" "mix_e" "$P4_DUR" 20
 
     run_mix_d "p4_${proto}_mix_d" "$homa_proto" "$P4_DUR"
 done

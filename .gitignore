@@ -31,3 +31,16 @@ saved_traces/
 .beads-credential-key
 .beads/proxieddb/
 *.gate.lock*
+
+# Kernel module build outputs
+homa.ko
+homa.mod
+homa.mod.c
+Module.symvers
+modules.order
+.*.cmd
+
+# Compiled util binaries and local scripts
+util/cp_node
+util/switch.py
+util/logs/
